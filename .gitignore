@@ -1,0 +1,13 @@
+# Banco de dados (contém suas posições reais e token de API -- NUNCA subir)
+carteira.db
+
+# Cache do Python
+__pycache__/
+*.pyc
+
+# Ambiente virtual, se você criar um
+venv/
+.venv/
+
+# Configurações do VSCode (opcional manter, mas geralmente não precisa)
+.vscode/
