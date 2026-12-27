@@ -11,3 +11,13 @@ venv/
 
 # Configurações do VSCode (opcional manter, mas geralmente não precisa)
 .vscode/
+# Cópias de segurança do banco (contêm seus dados)
+backups/
+logs/
+# Dados de mercado públicos do Explorar Ativos (baixados de novo pelo app)
+dados_mercado.db*
+
+# Nova interface web: dados da janela WebView2 e artefatos do front
+.webview/
+frontend/node_modules/
+CarteiraDerivativos.exe

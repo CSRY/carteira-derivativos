@@ -1,0 +1,14 @@
+# Bibliotecas do Projeto Opcoes (Python 3.14)
+# Interface: React/TypeScript em frontend/ (compilada com Node.js); servidor: FastAPI; janela: WebView2
+fastapi==0.168.4
+uvicorn[standard]==0.58.0
+python-multipart==0.0.37
+pywebview==6.2.1
+# Dados e regras de negócio
+beautifulsoup4==4.15.0
+openpyxl==3.1.5
+pdfplumber==0.11.10
+playwright==1.62.0
+requests==2.34.2
+xlrd==2.0.2
+yfinance==1.7.0

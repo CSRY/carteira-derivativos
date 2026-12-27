@@ -1,0 +1,38 @@
+:root {
+  --cor-positivo: #1B7A43;
+  --cor-negativo: #C0392B;
+  --cor-alerta: #A15C00;
+  --cor-destaque: #2F5F8F;
+}
+
+[data-mantine-color-scheme='dark'] {
+  --cor-positivo: #2ECC71;
+  --cor-negativo: #E74C3C;
+  --cor-alerta: #E0A43A;
+  --cor-destaque: #9FB3C8;
+}
+
+html, body, #root { height: 100%; }
+
+body {
+  -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
+}
+
+/* rolagem fina e discreta, combinando com o tema */
+* { scrollbar-width: thin; scrollbar-color: var(--borda) transparent; }
+
+.marca {
+  font-family: Georgia, 'Times New Roman', serif;
+  letter-spacing: 1.5px;
+  font-weight: 700;
+  color: var(--mantine-primary-color-filled);
+}
+
+.link-nav[data-active] {
+  border-left: 2px solid var(--mantine-primary-color-filled);
+}
+
+.ag-right-aligned-header .ag-header-cell-label { justify-content: flex-end; }
+
+.mantine-Card-root { background: var(--superficie); }
