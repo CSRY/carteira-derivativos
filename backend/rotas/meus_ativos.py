@@ -10,9 +10,10 @@ from database import (
     obter_periodo_fii, salvar_periodo_fii, obter_segmento_fii, salvar_segmento_fii, SEGMENTOS_FII,
     obter_resumo_ativo, salvar_resumo_ativo, obter_classe_acao, salvar_classe_acao, CLASSES_ACAO,
     obter_indicadores_acao, salvar_indicadores_acao, obter_valor_manual_ativo, salvar_valor_manual_ativo,
-    listar_todos_os_lotes,
+    listar_todos_os_lotes, vendas_inconsistentes,
     obter_margem_opcoes_ativo, salvar_margem_opcoes_ativo, ativo_na_lista_margem, obter_exterior_ativo,
-    info_lista_margem, NOMES_INDICADORES_ACAO,
+    info_lista_margem, NOMES_INDICADORES_ACAO, obter_resumo_ia, obter_todas_margens_garantia,
+    salvar_margem_garantia, obter_todos_exterior, MARGEM_FII_ESTIMADA,
 )
 from backend import tarefas
 from backend.util import json_de, numero
@@ -40,6 +41,109 @@ def historico():
     return json_de(listar_todos_os_lotes())
 
 
+def _tarefa_resumos(tickers: list[str]) -> dict:
+    def trabalho(t):
+        import ia_resumos
+        try:
+            r = ia_resumos.gerar_resumos(tickers, t.informar)
+        except ia_resumos.ErroResumo as e:
+            raise RuntimeError(str(e))
+        msg = f"Resumo atualizado: {len(r['salvos'])} ativo(s)."
+        if r["faltaram"]:
+            msg += f" A IA não devolveu: {', '.join(r['faltaram'])}."
+        return {"mensagem": msg}
+    return tarefas.iniciar("resumos_ia", trabalho).json()
+
+
+@rotas.post("/resumos-ia")
+def resumos_ia_todos():
+    """Resumo pela IA (Ponte Claude) de todos os ativos com posição em carteira."""
+    import ia_resumos
+    return _tarefa_resumos(ia_resumos.ativos_em_carteira())
+
+
+@rotas.post("/{ticker}/resumo-ia")
+def resumo_ia(ticker: str):
+    _ativo(ticker)
+    return _tarefa_resumos([ticker])
+
+
+def _tarefa_margem_garantia(tickers: list[str], t) -> dict:
+    """
+    Margem de cada ativo pela aba Garantias do simulador da B3: 1 unidade do ativo, sozinha no
+    simulador; o valor da garantia ÷ a cotação do ativo = percentual aceito como margem
+    (ex.: 1 POMO4 = R$ 2,31 de garantia; 2,31 ÷ 3,09 = 74,76%).
+    Cotação = a mesma do Dashboard; sem ela, o fechamento do pregão anterior (Yahoo).
+    """
+    import os
+    from automacao_b3 import consultar_garantias_b3
+    from backend import cotacoes_estado
+    if os.environ.get("CARTEIRA_SEM_REDE") == "1":
+        raise RuntimeError("Sem rede (modo de teste).")
+    cotacoes = cotacoes_estado.precos()
+    faltam = [tk for tk in tickers if not cotacoes.get(tk)]
+    anteriores = {}
+    if faltam:
+        from cotacoes import buscar_fechamento_anterior
+        t.informar("Yahoo Finance: cotação dos ativos sem preço...")
+        anteriores = buscar_fechamento_anterior(faltam)
+    res = consultar_garantias_b3([{"ticker": tk, "quantidade": 1} for tk in tickers], informar=t.informar)
+    aceitos, recusados, sem_preco = [], [], []
+    hoje = date.today().isoformat()
+    for tk in tickers:
+        r = res.get(tk) or {"aceito": False, "garantia": None}
+        preco, data_preco = (cotacoes[tk], hoje) if cotacoes.get(tk) else anteriores.get(tk, (None, None))
+        if r["aceito"] and (r["garantia"] is None or not preco):
+            sem_preco.append(tk)
+            continue  # mantém o último percentual conhecido
+        pct = r["garantia"] / preco if r["aceito"] else 0.0
+        salvar_margem_garantia(tk, r["aceito"], pct, r["garantia"], 1, preco, data_preco)
+        (aceitos if r["aceito"] else recusados).append(tk)
+    msg = f"Margem calculada para {len(aceitos)} ativo(s) aceito(s) como garantia."
+    if recusados:
+        msg += f" Não aceitos pela B3 (contam 0%): {', '.join(recusados)}."
+    if sem_preco:
+        msg += f" Sem cotação ou sem resultado (mantido o último valor): {', '.join(sem_preco)}."
+    return {"mensagem": msg}
+
+
+def _tickers_para_margem() -> list[str]:
+    exterior = obter_todos_exterior()
+    return [a["ticker"] for a in listar_ativos_cadastrados()
+            if a["classe_nome"] not in ("Renda Fixa", "FII") and not exterior.get(a["ticker"])]
+
+
+@rotas.post("/margem-garantias")
+def margem_garantias():
+    tickers = [tk for tk in _tickers_para_margem() if calcular_posicao_ativo(tk)["quantidade_total"] > 0]
+    if not tickers:
+        raise HTTPException(400, "Nenhum ativo em carteira para consultar.")
+    return tarefas.iniciar("margem_garantias", lambda t: _tarefa_margem_garantia(tickers, t)).json()
+
+
+@rotas.post("/{ticker}/margem-garantia")
+def margem_garantia(ticker: str):
+    ticker = ticker.upper()
+    if ticker not in _tickers_para_margem():
+        raise HTTPException(400, "A margem por garantia só vale para ativos da B3 aceitos pelo simulador (não FII, Renda Fixa nem exterior).")
+    return tarefas.iniciar("margem_garantias", lambda t: _tarefa_margem_garantia([ticker], t)).json()
+
+
+def _margem_do_ativo(ticker: str, pos: dict) -> dict | None:
+    """Percentual salvo + quanto vale hoje em R$ (quantidade × cotação atual × percentual)."""
+    from backend import cotacoes_estado
+    if _ativo(ticker)["classe_nome"] == "FII":
+        m = {"aceito": True, "percentual": MARGEM_FII_ESTIMADA, "estimativa_fixa": True, "data_consulta": None,
+             "data_preco": None, "preco_referencia": None, "valor_garantia": None}
+    else:
+        m = obter_todas_margens_garantia().get(ticker)
+    if not m:
+        return None
+    preco = cotacoes_estado.precos().get(ticker) or m.get("preco_referencia")
+    valor = pos["quantidade_total"] * preco * m["percentual"] if preco and m.get("percentual") is not None else None
+    return {**m, "preco_atual": preco, "valor_margem": round(valor, 2) if valor is not None else None}
+
+
 @rotas.get("/{ticker}")
 def detalhe(ticker: str):
     a = _ativo(ticker)
@@ -54,8 +158,10 @@ def detalhe(ticker: str):
         lista_margem = "fora da lista de margem" if info_lista_margem()[0] else ""
     d = {
         "ticker": ticker, "classe": classe, "posicao": pos, "lotes": json_de(listar_lotes(ticker)),
+        "vendas_inconsistentes": vendas_inconsistentes(ticker),
         "margem_opcoes": bool(obter_margem_opcoes_ativo(ticker)) and not exterior, "exterior": bool(exterior),
-        "lista_margem": lista_margem, "resumo": obter_resumo_ativo(ticker) or "",
+        "lista_margem": lista_margem, "resumo": obter_resumo_ativo(ticker) or "", "resumo_ia": obter_resumo_ia(ticker),
+        "margem_garantia": _margem_do_ativo(ticker, pos),
         "statusinvest": STATUSINVEST["FII" if classe == "FII" else ""].format(t=ticker.lower()),
     }
     if classe == "FII":
@@ -97,10 +203,19 @@ def novo_lote(ticker: str, l: Lote):
 class EdicaoLote(BaseModel):
     preco: float | str | None = None
     quantidade: float | str | None = None
+    data_compra: str | None = None  # ISO
 
 
 @rotas.put("/lotes/{lote_id}")
 def editar_lote(lote_id: int, e: EdicaoLote):
+    if e.data_compra is not None:
+        try:
+            data = date.fromisoformat(e.data_compra[:10])
+        except ValueError:
+            raise HTTPException(400, "Data inválida.")
+        if data > date.today():
+            raise HTTPException(400, "A data não pode ser no futuro.")
+        atualizar_lote(lote_id, data_compra=data.isoformat())
     if e.preco is not None:
         v = numero(e.preco, "o preço")
         if v <= 0:

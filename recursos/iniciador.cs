@@ -5,8 +5,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyTitle("Carteira & Derivativos")]
-[assembly: System.Reflection.AssemblyProduct("Carteira & Derivativos")]
+[assembly: System.Reflection.AssemblyTitle("Nexus")]
+[assembly: System.Reflection.AssemblyProduct("Nexus")]
 
 static class Iniciador
 {
@@ -41,21 +41,21 @@ static class Iniciador
         {
             MessageBox.Show("Não encontrei o main.py ao lado deste executável.\n" +
                 "Deixe o CarteiraDerivativos.exe na pasta do projeto e use um atalho para ele.",
-                "Carteira & Derivativos", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                "Nexus", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
         string python = AcharPython(pasta);
         if (python == null)
         {
             MessageBox.Show("Não encontrei o Python 3.14. Rode o instalar_no_notebook.bat uma vez neste computador.",
-                "Carteira & Derivativos", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                "Nexus", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
         var info = new ProcessStartInfo(python, "main.py") { WorkingDirectory = pasta, UseShellExecute = false };
         try { Process.Start(info); }
         catch (Exception e)
         {
-            MessageBox.Show("Não foi possível abrir o app:\n" + e.Message, "Carteira & Derivativos",
+            MessageBox.Show("Não foi possível abrir o app:\n" + e.Message, "Nexus",
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }

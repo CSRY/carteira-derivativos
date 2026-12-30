@@ -18,7 +18,7 @@ type Inicio = {
   saldo: number
   tema: string
   ultima_pagina: string
-  cotacoes: { texto: string; atualizando: boolean }
+  cotacoes: { texto: string; atualizando: boolean; falhou?: boolean }
   atualizacao_automatica: { estado: string; progresso: string; erro: string | null; resultado: { resumos: string[] } | null } | null
 }
 
@@ -106,7 +106,7 @@ export default function App() {
         <Group h="100%" px="lg" justify="space-between" wrap="nowrap">
           <Group gap="sm" wrap="nowrap">
             <Burger opened={aberto} onClick={toggle} hiddenFrom="sm" size="sm" />
-            <Group gap={10} wrap="nowrap"><img src="/diamante.svg" alt="" width={26} height={26} /><Text className="marca" size="lg">CARTEIRA &amp; DERIVATIVOS</Text></Group>
+            <Group gap={10} wrap="nowrap"><img src="/diamante.svg" alt="" width={26} height={26} /><Text className="marca" size="lg">NEXUS</Text></Group>
             {auto?.estado === 'rodando' && (
               <Badge variant="light" color="gray" leftSection={<Loader size={10} />} visibleFrom="md">
                 {auto.progresso}
@@ -115,6 +115,11 @@ export default function App() {
             {auto?.estado === 'erro' && (
               <Tooltip label={auto.erro} multiline w={360}>
                 <Badge variant="light" color="orange" visibleFrom="md">Atualização automática com falha</Badge>
+              </Tooltip>
+            )}
+            {inicio.data?.cotacoes.falhou && !inicio.data.cotacoes.atualizando && (
+              <Tooltip label={inicio.data.cotacoes.texto} multiline w={380}>
+                <Badge variant="light" color="orange" visibleFrom="md">Yahoo sem resposta · usando cotações salvas</Badge>
               </Tooltip>
             )}
             {inicio.data?.cotacoes.atualizando && (

@@ -31,13 +31,29 @@ export default function Comparacao() {
   if (!m) return <Carregando />
   const atual = aba ?? CLASSES[Number(m.sub_aba) || 0].id
 
+  async function corrigirUm(ticker: string, classe: string) {
+    try {
+      const info = await api.get<{ via_ponte: boolean; modelo: string }>('/comparacao/ia/info')
+      const oque = classe === 'acao' ? 'a categoria e os dados do setor (e consenso de lucro, com fonte)'
+        : classe === 'fii' ? 'o tipo do FII' : 'o índice, a taxa, o patrimônio e o NAV (primeiro o app baixa o NAV oficial do site da gestora; a IA só procura o que faltar)'
+      const texto = info.via_ponte
+        ? `Pela Ponte Claude: revisa só ${ticker} (${oque}). A ponte pode não ter busca na web; nesse caso o NAV fica vazio. Deixe a Ponte Claude aberta e clique em Responder.`
+        : `O Claude (${info.modelo}) vai pesquisar na web só ${ticker}: ${oque}. É cobrado na sua conta da API, bem menos que a análise de toda a carteira. Os outros ativos continuam como estão.`
+      modals.openConfirmModal({
+        title: `Corrigir ${ticker} com IA`, children: <Text size="sm">{texto}</Text>,
+        labels: { confirm: 'Continuar', cancel: 'Cancelar' },
+        onConfirm: async () => { try { ia.acompanhar(await api.post('/comparacao/ia', { tickers: [ticker] })) } catch (e) { avisarErro(e) } },
+      })
+    } catch (e) { avisarErro(e) }
+  }
+
   async function dispararIa() {
     try {
       const info = await api.get<{ via_ponte: boolean; modelo: string; tem_dados: boolean; acoes: number; fiis: number; etfs: number }>('/comparacao/ia/info')
       if (!info.tem_dados) return avisarErro('Clique em “Atualizar dados” na sub-aba Ações (e nas de FIIs e ETFs) antes: a IA usa os setores do Fundamentus como ponto de partida.', 'Atualize os dados primeiro')
       const texto = info.via_ponte
         ? `Sem chave da API: o pedido vai pela Ponte Claude e classifica ${info.acoes} ações, ${info.fiis} FIIs e ${info.etfs} ETFs. Só tickers, setores e indicadores públicos são enviados. A ponte não busca na web, então Basileia, consenso de lucro, taxas e Tesouro IPCA+ não são atualizados (exigem a chave da API). Deixe a Ponte Claude aberta e clique em Responder quando o pedido aparecer.`
-        : `O Claude (${info.modelo}) vai pesquisar na web e revisar ${info.acoes} ações, ${info.fiis} FIIs e ${info.etfs} ETFs: categoria de cada ação e tipo de cada FII; Basileia, inadimplência e eficiência dos bancos; índice combinado das seguradoras; consenso de lucro e payout distorcido (só com fonte); índice, taxa e patrimônio dos ETFs; taxa do Tesouro IPCA+. Só tickers, setores e indicadores públicos são enviados (nada de quantidades ou valores seus). Leva alguns minutos e é cobrado na sua conta da API (em geral alguns reais por análise).`
+        : `O Claude (${info.modelo}) vai pesquisar na web e revisar ${info.acoes} ações, ${info.fiis} FIIs e ${info.etfs} ETFs: categoria de cada ação e tipo de cada FII; Basileia, inadimplência e eficiência dos bancos; índice combinado das seguradoras; consenso de lucro e payout distorcido (só com fonte); índice, taxa, patrimônio e NAV dos ETFs (o NAV só dos que o app não conseguiu baixar da gestora); taxa do Tesouro IPCA+. Só tickers, setores e indicadores públicos são enviados (nada de quantidades ou valores seus). Leva alguns minutos e é cobrado na sua conta da API (em geral alguns reais por análise).`
       modals.openConfirmModal({
         title: 'Categorizar e corrigir com IA', size: 'lg', children: <Text size="sm">{texto}</Text>,
         labels: { confirm: 'Continuar', cancel: 'Cancelar' },
@@ -61,7 +77,7 @@ export default function Comparacao() {
         </Tabs.List>
         {CLASSES.map((c) => (
           <Tabs.Panel key={c.id} value={c.id} pt="md">
-            <PainelClasse classe={c.id} meta={m[c.id]} />
+            <PainelClasse classe={c.id} meta={m[c.id]} iaRodando={ia.rodando} aoCorrigir={(t) => corrigirUm(t, c.id)} />
           </Tabs.Panel>
         ))}
       </Tabs>
@@ -70,7 +86,9 @@ export default function Comparacao() {
   )
 }
 
-function PainelClasse({ classe, meta }: { classe: 'acao' | 'fii' | 'etf'; meta: MetaPainel }) {
+function PainelClasse({ classe, meta, iaRodando, aoCorrigir }: {
+  classe: 'acao' | 'fii' | 'etf'; meta: MetaPainel; iaRodando: boolean; aoCorrigir: (ticker: string) => void
+}) {
   const qc = useQueryClient()
   const q = useQuery({ queryKey: ['comparacao', classe], queryFn: () => api.get<Dados>(`/comparacao/${classe}`) })
   const t = useTarefa((x) => { avisarFimTarefa(x, 'Dados atualizados'); q.refetch() })
@@ -112,7 +130,12 @@ function PainelClasse({ classe, meta }: { classe: 'acao' | 'fii' | 'etf'; meta: 
       {t.rodando && <Nota titulo="Atualizando">{t.tarefa?.progresso || 'Aguarde...'}</Nota>}
       <PainelIndicadores meta={meta} dados={d} carregando={q.isFetching && !d} topo={topo}
         textoVazio="Nenhum ativo desta classe em carteira." textoSemDados="Ainda sem dados: clique em “Atualizar dados”."
-        aoEditar={classe === 'acao' ? async (tk, ch, tx) => { const ok = await editarValorAcao(tk, ch, tx); if (ok) q.refetch(); return ok } : undefined} />
+        aoEditar={classe !== 'fii' ? async (tk, ch, tx) => { const ok = await editarValorAcao(tk, ch, tx); if (ok) q.refetch(); return ok } : undefined}
+        acaoDetalhe={(l) => (
+          <Button size="xs" variant="light" leftSection={<IconRobot size={14} />} disabled={!l} loading={iaRodando} onClick={() => l && aoCorrigir(l.ticker)}>
+            {l ? `Corrigir ${l.ticker} com IA` : 'Corrigir com IA'}
+          </Button>
+        )} />
     </Stack>
   )
 }

@@ -1,7 +1,7 @@
 // Simular: posição simulada em opções (cópia editável da real), simulação monetária com fila de ordens e margem B3.
 import { useEffect, useMemo, useState } from 'react'
 import {
-  Button, Group, Stack, Text, TextInput, NumberInput, SegmentedControl, Modal, Badge, ActionIcon, Tooltip, Switch,
+  Button, Group, Stack, Text, TextInput, NumberInput, SegmentedControl, Modal, Badge, ActionIcon, Tooltip, Switch, SimpleGrid,
 } from '@mantine/core'
 import { modals } from '@mantine/modals'
 import { useQuery } from '@tanstack/react-query'
@@ -14,14 +14,16 @@ import { Pagina, Secao, Nota, Carregando, ErroCarregar, CartaoValor, Grade } fro
 import { Tabela, col, celula } from '../componentes/Tabela'
 import { moeda, numero, inteiro, lerNumero } from '../formatacao'
 
-type Opcao = { ticker: string; ativo_base: string; tipo_opcao: string; quantidade: number; preco_medio: number | null; projetada?: number }
+type Opcao = { ticker: string; ativo_base: string; tipo_opcao: string; quantidade: number; preco_medio: number | null; projetada?: number; strike?: number | null; strike_venc?: string }
+type Strikes = Record<string, { strike: number; vencimento?: string }>
 type Dados = {
   opcoes: Opcao[]; saldo_corretora: number
   resultado: { total_comprado: number; total_vendido: number; resultado_liquido: number; sem_preco: string[] }
 }
 type Ordem = { id: number; ticker: string; operacao: 'Compra' | 'Venda'; quantidade: number; preco: number; concluida: boolean }
 type LinhaFila = Ordem & { valor: number; saldo_apos: number }
-type Margem = { saldo_deficit_superavit: number | null; detalhes: Record<string, number | null> }
+type TotalMargem = { saldo: number | null; detalhes: Record<string, number | null> }
+type Margem = { por_tipo: Record<string, TotalMargem>; blocos: { ativo: string; tipo: string; opcoes: number; saldo: number | null; detalhes: Record<string, number | null> }[] }
 
 const CHAVE_FILA = 'simular_fila'
 const CHAVE_SALDO = 'simular_saldo_inicial'
@@ -31,6 +33,11 @@ export default function Simular() {
   const [filtro, setFiltro] = useState('ambas')
   const [monetario, setMonetario] = useState(() => localStorage.getItem('simular_monetario') === '1')
   const q = useQuery({ queryKey: ['simular', filtro], queryFn: () => api.get<Dados>(`/simular?filtro=${filtro}`) })
+  // Strike real (Opções.net): consulta separada e lenta, não segura a tabela
+  const qStrikes = useQuery({
+    queryKey: ['simular-strikes', [...new Set((q.data?.opcoes ?? []).map((o) => o.ticker))].sort().join(',')],
+    queryFn: () => api.get<Strikes>('/simular/strikes'), enabled: !!q.data, staleTime: 30 * 60_000, retry: 1,
+  })
   const { executar } = useAcao()
   const [ticker, setTicker] = useState('')
   const [qtd, setQtd] = useState<string | number>('')
@@ -52,13 +59,15 @@ export default function Simular() {
 
   const d = q.data
   const linhas = useMemo(() => {
+    const st = qStrikes.data ?? {}
     const ls = [...(d?.opcoes ?? [])].sort((a, b) => (a.ativo_base + a.ticker).localeCompare(b.ativo_base + b.ticker))
+      .map((o) => ({ ...o, strike: st[o.ticker]?.strike ?? null, strike_venc: st[o.ticker]?.vencimento }))
     if (!monetario) return ls
     return ls.map((o) => ({
       ...o,
       projetada: o.quantidade + fila.filter((f) => f.ticker === o.ticker).reduce((s, f) => s + (f.operacao === 'Compra' ? f.quantidade : -f.quantidade), 0),
     }))
-  }, [d, monetario, fila])
+  }, [d, monetario, fila, qStrikes.data])
 
   if (q.error) return <ErroCarregar erro={q.error} />
   if (!d) return <Carregando />
@@ -139,14 +148,29 @@ export default function Simular() {
       {margem && (
         <Secao titulo="Resultado da consulta de margem (B3)" cor="var(--mantine-primary-color-filled)"
           acoes={<Button size="xs" variant="subtle" onClick={() => setMargem(null)}>Fechar</Button>}>
-          <Text fw={700} size="lg" c={(margem.saldo_deficit_superavit ?? 0) >= 0 ? 'var(--cor-positivo)' : 'var(--cor-negativo)'}>
-            Saldo (Déficit / Superávit): {margem.saldo_deficit_superavit != null ? moeda(margem.saldo_deficit_superavit) : 'não encontrado'}
-          </Text>
-          <Stack gap={2} mt="sm">
-            {Object.entries(margem.detalhes ?? {}).map(([k, v]) => (
-              <Group key={k} justify="space-between" maw={520}><Text size="sm" c="dimmed">{k}</Text><Text size="sm">{v != null ? moeda(v) : '-'}</Text></Group>
-            ))}
-          </Stack>
+          <SimpleGrid cols={{ base: 1, md: 2 }}>
+            {(['CALL', 'PUT'] as const).filter((t) => margem.por_tipo[t]).map((t) => {
+              const tot = margem.por_tipo[t]
+              return (
+                <div key={t}>
+                  <Text fw={700} size="lg" c={(tot.saldo ?? 0) >= 0 ? 'var(--cor-positivo)' : 'var(--cor-negativo)'}>
+                    {t === 'CALL' ? 'Opções de compra' : 'Opções de venda'}: {tot.saldo != null ? moeda(tot.saldo) : 'não encontrado'}
+                  </Text>
+                  <Stack gap={2} mt={4}>
+                    {Object.entries(tot.detalhes).filter(([, v]) => v != null).map(([k, v]) => (
+                      <Group key={k} justify="space-between" maw={420}><Text size="sm" c="dimmed">{k}</Text><Text size="sm">{moeda(v as number)}</Text></Group>
+                    ))}
+                  </Stack>
+                  <Stack gap={0} mt="xs">
+                    {margem.blocos.filter((b) => b.tipo === t).map((b, i) => (
+                      <Text key={i} size="xs" c="dimmed">{b.ativo} · {b.opcoes} opç{b.opcoes > 1 ? 'ões' : 'ão'} · saldo {b.saldo != null ? moeda(b.saldo) : '-'}</Text>
+                    ))}
+                  </Stack>
+                </div>
+              )
+            })}
+          </SimpleGrid>
+          <Text size="xs" c="dimmed" mt="sm">Cada ativo-objeto é calculado separado, e opções de compra nunca junto com opções de venda (até 20 por cálculo, limite do simulador). Os totais de compra e de venda não são somados, porque as margens são contabilizadas de forma diferente.</Text>
         </Secao>
       )}
       {tarefaMargem.rodando && <Nota titulo="Consultando o simulador da B3">{tarefaMargem.tarefa?.progresso || 'Aguarde...'}</Nota>}
@@ -185,6 +209,12 @@ export default function Simular() {
               col.texto('ativo_base', 'Ativo', { cellStyle: { fontWeight: 600 } }),
               col.texto('ticker', 'Opção'),
               col.centro('tipo_opcao', 'Tipo'),
+              col.numero<Opcao>('strike', 'Strike', 2, {
+                valueFormatter: (p: any) => (p.value != null ? numero(p.value, 2) : qStrikes.isFetching ? '…' : '—'),
+                tooltipValueGetter: (p: any) => p.value == null
+                  ? (qStrikes.isFetching ? 'Buscando no Opções.net...' : 'Não encontrado no Opções.net')
+                  : `Strike atual no Opções.net${p.data?.strike_venc ? ` · vencimento ${p.data.strike_venc.split('-').reverse().join('/')}` : ''}`,
+              }),
               col.inteiro('quantidade', 'Quantidade', { editable: true, valueParser: (p: any) => p.newValue, cellStyle: celula((p) => (p.value > 0 ? 'var(--cor-positivo)' : 'var(--cor-negativo)')) }),
               ...(monetario ? [
                 col.inteiro<Opcao>('projetada', 'Projetada', { cellStyle: celula((p) => (p.value !== p.data?.quantidade ? 'var(--cor-alerta)' : null)) }),

@@ -7,6 +7,7 @@ sem janelas no meio:
   2. confirmar(id, decisoes) -> grava operações, saldo e exercícios conforme as decisões.
 """
 
+import os
 import threading
 import time
 import uuid
@@ -19,14 +20,16 @@ from database import (
     adicionar_movimentacao_saldo, obter_saldo_corretora, listar_previas_pendentes, listar_saldo_previas_antigas,
     marcar_previas_substituidas, remover_movimentacoes_por_referencia, remover_movimentacao_saldo,
     obter_valor_saldo_por_referencia, casar_exercicios_com_wheel, listar_exercicios_wheel_da_nota,
-    exercer_operacao_wheel, lancar_exercicio_wheel_no_saldo,
+    exercer_operacao_wheel, lancar_exercicio_wheel_no_saldo, adicionar_operacao_wheel,
+    listar_recompras_pendentes, adicionar_recompra_pendente, marcar_recompras_usadas,
 )
 from formatacao import data_br_para_iso, data_iso_para_br, moeda_br
 from nota_corretagem import (
     extrair_dados_nota, consolidar_negocios, consolidar_operacoes_acoes, formatar_posicao, linhas_operacoes,
     chave_nota_previa, operacoes_contidas,
 )
-from wheel_importacao import ajustar_ativo_base
+from wheel_importacao import ajustar_ativo_base, propor_wheel_da_nota
+from strikes_opcoes_net import strike_exato
 
 _analises: dict[str, dict] = {}
 _trava = threading.Lock()
@@ -73,6 +76,25 @@ def _data_nota(dados) -> str:
         return date.today().isoformat()
 
 
+def _propor_wheel(negocios: list[dict], data_nota: date, strikes: dict) -> tuple[list[dict], list[dict], list[str]]:
+    """Propostas para o Controle Wheel com o strike real do Opções.net (cache em 'strikes': {ticker: strike|None})."""
+    propostas, novas_pendentes, avisos = propor_wheel_da_nota(negocios, listar_ativos_wheel(), data_nota,
+                                                              listar_recompras_pendentes())
+    for p in propostas:
+        t = p["ticker_opcao"]
+        if t not in strikes:
+            strikes[t] = None if os.environ.get("CARTEIRA_SEM_REDE") == "1" else \
+                strike_exato(t, p["ativo"], p["ano"], p["mes"])
+        p["strike"] = strikes[t]
+    return propostas, novas_pendentes, avisos
+
+
+def _wheel_para_tela(propostas: list[dict] | None) -> list[dict] | None:
+    if propostas is None:
+        return None
+    return [{**p, "vencimento": f"{p['semana']} {p['mes']:02d}/{p['ano']}"} for p in propostas]
+
+
 def analisar(caminho: str, nome: str) -> dict:
     dados = extrair_dados_nota(caminho)
     numero_nota = dados["numero_nota"]
@@ -98,11 +120,15 @@ def analisar(caminho: str, nome: str) -> dict:
         previas_casadas = [p for p in listar_previas_pendentes() if operacoes_contidas(p["operacoes"], operacoes)]
         saldo_antigo = [dict(m) for m in listar_saldo_previas_antigas()]
 
-    extras = None
+    data_nota = date.fromisoformat(_data_nota(dados))
+    strikes: dict = {}
+    wheel, _, wheel_avisos = _propor_wheel(dados["negocios"], data_nota, strikes)
+    extras = wheel_extras = None
     if previas_casadas:
         ja = Counter(linha for p in previas_casadas for linha in p["operacoes"])
         neg_extra, acoes_extra = _operacoes_restantes(dados, ja)
         extras = _resumo_ops(consolidar_negocios(neg_extra), consolidar_operacoes_acoes(acoes_extra))
+        wheel_extras, _, _ = _propor_wheel(neg_extra, data_nota, strikes)
 
     exercicios = casar_exercicios_com_wheel(dados["exercicios"], _data_nota(dados)) if dados["exercicios"] else None
     abertas = [dict(op) for op in (exercicios or {}).get("abertas", [])]
@@ -116,7 +142,8 @@ def analisar(caminho: str, nome: str) -> dict:
         for k in [k for k, v in _analises.items() if time.time() - v["quando"] > VALIDADE_S]:
             del _analises[k]
         _analises[analise_id] = {"quando": time.time(), "dados": dados, "chave": chave, "operacoes": operacoes,
-                                 "previas": previas_casadas, "saldo_antigo": saldo_antigo, "nome": nome}
+                                 "previas": previas_casadas, "saldo_antigo": saldo_antigo, "nome": nome,
+                                 "strikes": strikes}
     return {
         **base, "situacao": "revisar", "id": analise_id,
         "operacoes": _resumo_ops(consolidado_opcoes, consolidado_acoes),
@@ -133,6 +160,7 @@ def analisar(caminho: str, nome: str) -> dict:
                                 f"{op['quantidade']} {op['ativo']} a {moeda_br(op['strike'])}", "ativo": op["ativo"]}
                                for op in abertas],
         "tickers_novos": novos,
+        "wheel": _wheel_para_tela(wheel), "wheel_extras": _wheel_para_tela(wheel_extras), "wheel_avisos": wheel_avisos,
     }
 
 
@@ -140,7 +168,8 @@ def confirmar(analise_id: str, d: dict) -> dict:
     """
     d: previas (números marcados), saldo_antigo (ids marcados), modo ("so_saldo" | "lancar_tudo"),
        classes ({ticker: classe_id | None}), valor_saldo (float | None = não lançar, só se estimado),
-       marcar_exercicios (bool).
+       marcar_exercicios (bool), wheel ({ticker_opcao: {"incluir", "strike", "premio"}}: ajustes do usuário
+       nas opções que entram no Controle Wheel).
     """
     with _trava:
         a = _analises.pop(analise_id, None)
@@ -163,6 +192,7 @@ def confirmar(analise_id: str, d: dict) -> dict:
     lancar = (d.get("modo") or "lancar_tudo") == "lancar_tudo" or not (a["previas"] or a["saldo_antigo"])
 
     extras = 0
+    negocios_lancados = dados["negocios"]
     if not lancar and previas:
         ja = Counter(linha for p in previas for linha in p["operacoes"])
         neg_extra, acoes_extra = _operacoes_restantes(dados, ja)
@@ -170,12 +200,16 @@ def confirmar(analise_id: str, d: dict) -> dict:
         if extras:
             consolidado_opcoes = consolidar_negocios(neg_extra)
             consolidado_acoes = consolidar_operacoes_acoes(acoes_extra)
+            negocios_lancados = neg_extra
             lancar = True
 
+    msg_wheel = []
     if lancar:
         pulados = _gravar_operacoes(dados, consolidado_opcoes, consolidado_acoes, classes)
         if pulados:
             avisos.append(f"Tickers não importados (sem classe escolhida): {', '.join(pulados)}.")
+        msg_wheel = _lancar_na_wheel(negocios_lancados, date.fromisoformat(_data_nota(dados)),
+                                     a.get("strikes", {}), d.get("wheel") or {})
 
     wheel_reavaliar = [i for p in previas for i in listar_exercicios_wheel_da_nota(f"previa:{p['numero_nota']}")]
     for p in previas:
@@ -200,7 +234,7 @@ def confirmar(analise_id: str, d: dict) -> dict:
     partes = [msg_ops]
     if substituidas:
         partes.append(f"{substituidas} lançamento(s) de prévia foram substituídos pelo valor desta nota.")
-    partes += [msg_saldo] + msg_ex + avisos
+    partes += [msg_saldo] + msg_wheel + msg_ex + avisos
     return {"mensagem": " ".join(p for p in partes if p), "saldo": obter_saldo_corretora()}
 
 
@@ -224,6 +258,32 @@ def _gravar_operacoes(dados, consolidado_opcoes, consolidado_acoes, classes) -> 
             cadastrados.add(t)
         adicionar_lote(t, op["operacao"], data_ref.isoformat(), op["preco"], op["quantidade"])
     return pulados
+
+
+def _lancar_na_wheel(negocios, data_nota: date, strikes: dict, ajustes: dict) -> list[str]:
+    propostas, novas_pendentes, avisos = _propor_wheel(negocios, data_nota, dict(strikes))
+    linhas = []
+    for r in novas_pendentes:
+        adicionar_recompra_pendente(r["ativo"], r["tipo_opcao"], r["ticker_opcao"], r["quantidade"], r["valor"],
+                                    data_nota.isoformat())
+    for p in propostas:
+        aj = ajustes.get(p["ticker_opcao"]) or {}
+        if aj.get("incluir") is False:
+            continue
+        strike = aj.get("strike") if aj.get("strike") is not None else p["strike"]
+        premio = aj.get("premio") if aj.get("premio") is not None else p["premio"]
+        if not strike or strike <= 0:
+            linhas.append(f"{p['ticker_opcao']}: sem strike — não entrou na Wheel (adicione manualmente).")
+            continue
+        op_id = adicionar_operacao_wheel(p["tipo_opcao"], p["ano"], p["mes"], p["semana"], p["ativo"], p["ticker_opcao"],
+                                         float(strike), p["quantidade"], float(premio), data_venda=data_nota.isoformat())
+        marcar_recompras_usadas(p["pendentes_ids"], op_id)
+        tipo = f"rolagem de {', '.join(p['rolagem_de'])}" if p["rolagem_de"] else "venda"
+        linhas.append(f"{p['ticker_opcao']} ({p['ativo']}, {tipo}): {p['quantidade']} a strike {moeda_br(strike)}, "
+                      f"prêmio {'−' if premio < 0 else '+'} {moeda_br(abs(float(premio)) * p['quantidade'])}.")
+    if not linhas and not avisos:
+        return []
+    return ["Controle Wheel:"] + linhas + avisos
 
 
 def _lancar_no_saldo(dados, numero_nota, chave, valor_informado) -> str:

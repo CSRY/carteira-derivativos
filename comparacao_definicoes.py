@@ -136,6 +136,8 @@ INDICADORES_ETFS = [
     I("vol_12m", "Volatilidade 12m", _pct, "Risco", True, pct=True),
     I("queda_max_12m", "Queda máx. 12m", _pct, "Risco", pct=True),
     I("sharpe", "Sharpe (sobre o CDI)", _numero, "Risco", True),
+    I("nav", "NAV (valor da cota)", _numero, "Preço × NAV", editavel=True),
+    I("premio_nav", "Prêmio/desconto s/ NAV", _pct, "Preço × NAV", True, pct=True),
     I("taxa_adm", "Taxa de administração", _pct, "Custos e tamanho (IA)", True, pct=True),
     I("patrimonio", "Patrimônio", _milhoes, "Custos e tamanho (IA)"),
     I("liquidez", "Liquidez diária", _milhoes, "Custos e tamanho (IA)", True),
@@ -269,6 +271,18 @@ EXPLICACOES_ETFS = {
                       "É negativa: quanto mais perto de zero, melhor."),
     "sharpe": ("maior", "Índice de Sharpe = (retorno 12m − CDI) ÷ volatilidade: retorno extra por unidade de risco.",
                "Negativo = rendeu menos que o CDI."),
+    "nav": ("neutro", "NAV = valor patrimonial da cota: patrimônio do ETF (valor dos ativos que ele tem) ÷ nº de cotas, "
+                      "calculado no fechamento do dia. O iNAV é a estimativa desse valor ao longo do pregão.",
+            "Automático (cota patrimonial oficial) para as gestoras que publicam: Investo, Nu Asset e Hashdex. Para as "
+            "que bloqueiam acesso automático (BlackRock/iShares, BTG, Itaú), dê dois cliques e digite o NAV do site da "
+            "gestora (ex.: 164,62 28/12/2026)."),
+    "premio_nav": ("faixa", "Prêmio/desconto = preço de mercado ÷ NAV − 1, com preço e NAV do mesmo dia. Positivo = "
+                            "prêmio (paga mais do que os ativos valem); negativo = desconto.",
+                   "Melhor perto de zero. É parecido com o P/VP de ações e FIIs, mas num ETF os formadores de mercado "
+                   "criam e resgatam cotas e trazem o preço de volta ao NAV; desvios maiores aparecem com pouca "
+                   "liquidez, spread largo ou ativos negociados fora do horário da B3 (exterior, cripto). Desconto não "
+                   "quer dizer que o ETF está barato: os ativos dele não ficam mais baratos por isso. Use ordem "
+                   "limitada. Não confundir com o P/L e o P/VP médios da carteira do ETF."),
     "taxa_adm": ("menor", "Taxa de administração anual cobrada pelo ETF.", ""),
     "patrimonio": ("maior", "Patrimônio líquido do ETF.", "ETFs maiores tendem a ter mais liquidez e menor risco de encerramento."),
     "liquidez": ("maior", "Volume médio negociado por dia (últimos 3 meses).", ""),
@@ -346,7 +360,13 @@ def _detalhe_etf(l: dict) -> str:
             f"12 meses: ETF {_pct(l['ret_12m'])} · CDI {_pct(l.get('cdi_12m'))} · Ibovespa {_pct(indices.get('IBOV'))}\n"
             f"          S&P 500 em R$ {_pct(indices.get('SP500'))} · Bitcoin em R$ {_pct(indices.get('BTC'))}\n"
             f"Sharpe = (12m − CDI) ÷ volatilidade {_pct(l['vol_12m'])} = {_numero(l.get('sharpe'))}\n"
-            f"Taxa de adm.: {_pct(l.get('taxa_adm'))} · patrimônio {_milhoes(l.get('patrimonio'))}\n\n"
+            f"Taxa de adm.: {_pct(l.get('taxa_adm'))} · patrimônio {_milhoes(l.get('patrimonio'))}\n"
+            + (f"NAV {numero_br(l['nav'], 2)} em {datetime.fromisoformat(l['nav_data']).strftime('%d/%m/%Y')} "
+               f"({l['nav_fonte']})\n"
+               + (f"Prêmio/desconto = preço {numero_br(l['preco_nav'], 2)} ÷ NAV {numero_br(l['nav'], 2)} − 1 = "
+                  f"{_pct(l['premio_nav'])}\n" if l.get("premio_nav") is not None else "")
+               if l.get("nav") else "NAV: não disponível (dois cliques na coluna NAV para digitar o do site da gestora)\n")
+            + "\n"
             "Retornos com preços ajustados por proventos. '—' = menos de 12 meses de histórico.")
 
 

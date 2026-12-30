@@ -15,6 +15,7 @@ from backend import tarefas
 from registro import log
 
 INTERVALO_S = 15 * 60
+INTERVALO_FALHA_S = 3 * 60  # sem nenhuma cotação (internet/Yahoo): tenta de novo mais cedo
 NOME_TAREFA = "cotacoes"
 
 _trava = threading.Lock()
@@ -62,6 +63,15 @@ def atualizar(origem: str = "manual") -> tarefas.Tarefa | None:
         except Exception as e:
             _status["texto"] = f"Última tentativa de atualizar cotações falhou ({e})"
             raise
+        if not cotacoes:
+            # nenhum ticker respondeu: problema de conexão, não dos ativos -- mantém as cotações salvas
+            quando = _status.get("quando")
+            desde = f" de {datetime.fromisoformat(quando):%d/%m %H:%M}" if quando else ""
+            _status["texto"] = (f"Yahoo Finance não respondeu às {datetime.now():%H:%M} (sem internet ou limite de "
+                                f"consultas). Usando as cotações salvas{desde}; nova tentativa em "
+                                f"{INTERVALO_FALHA_S // 60} min.")
+            _status["falhou"] = True
+            return {"atualizadas": 0, "total": len(tickers), "do_cache": [], "sem": [], "falhou": True}
         salvar_cotacoes_cache(cotacoes)
         cache = carregar_cotacoes_cache()
         faltando = [t for t in tickers if t not in cotacoes]
@@ -77,7 +87,7 @@ def atualizar(origem: str = "manual") -> tarefas.Tarefa | None:
             texto += f" · última cotação salva: {', '.join(do_cache)}"
         if sem:
             texto += f" · sem cotação: {', '.join(sem)}"
-        _status.update(texto=texto, quando=agora.isoformat(timespec="seconds"), origem=origem)
+        _status.update(texto=texto, quando=agora.isoformat(timespec="seconds"), origem=origem, falhou=False)
         return {"atualizadas": len(cotacoes), "total": len(tickers), "do_cache": do_cache, "sem": sem}
 
     return tarefas.iniciar(NOME_TAREFA, trabalho)
@@ -87,10 +97,16 @@ def iniciar_ciclo():
     def ciclo():
         time.sleep(3)
         while True:
+            espera = INTERVALO_S
             try:
-                atualizar("automática")
+                tarefa = atualizar("automática")
+                while tarefa and tarefa.estado == "rodando":
+                    time.sleep(1)
+                if tarefa and (tarefa.estado == "erro" or (tarefa.resultado or {}).get("falhou")):
+                    espera = INTERVALO_FALHA_S
             except Exception:
                 log.exception("Ciclo automático de cotações falhou")
-            time.sleep(INTERVALO_S)
+                espera = INTERVALO_FALHA_S
+            time.sleep(espera)
 
     threading.Thread(target=ciclo, daemon=True, name="ciclo_cotacoes").start()

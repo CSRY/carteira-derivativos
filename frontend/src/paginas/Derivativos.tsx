@@ -10,7 +10,7 @@ import { IconFileImport, IconPlus, IconTrash, IconAlertTriangle } from '@tabler/
 import { api, useAcao, avisarErro } from '../api'
 import { Pagina, Secao, Nota, Carregando, ErroCarregar } from '../componentes/Layout'
 import { Tabela, col, celula } from '../componentes/Tabela'
-import { moeda, data } from '../formatacao'
+import { moeda, data, lerNumero } from '../formatacao'
 
 type Opcao = { ticker: string; ativo_base: string; tipo_opcao: string; quantidade: number; data_vencimento: string | null; strike?: number }
 type Dados = { opcoes: Opcao[]; removidas_vencidas: Opcao[]; classes: { id: number; nome: string }[] }
@@ -28,7 +28,7 @@ export default function Derivativos() {
   if (q.error) return <ErroCarregar erro={q.error} />
   const d = q.data
   if (!d) return <Carregando />
-  const recarregar = ['derivativos', 'saldo', 'meus-ativos', 'dashboard', 'wheel']
+  const recarregar = ['derivativos', 'saldo', 'meus-ativos', 'dashboard', 'wheel', 'wheel-recompras']
 
   async function ajustar() {
     const ok = await executar(() => api.post('/derivativos/ajustar', { ticker, quantidade: Number(qtd), operacao }), { recarregar })
@@ -107,7 +107,13 @@ type Analise = {
   extras_se_so_saldo?: { opcoes: string[]; acoes: string[] } | null
   exercicios_abertos?: { id: number; texto: string; ativo: string }[]
   tickers_novos?: string[]
+  wheel?: PropostaWheel[]; wheel_extras?: PropostaWheel[] | null; wheel_avisos?: string[]
 }
+type PropostaWheel = {
+  ativo: string; tipo_opcao: string; ticker_opcao: string; vencimento: string; quantidade: number
+  valor_venda: number; custo_recompra: number; premio_total: number; premio: number; rolagem_de: string[]; strike: number | null
+}
+type AjusteWheel = { incluir: boolean; strike: string | number; premio: string | number }
 
 export function ImportarNotas({ arquivos, classes, aoTerminar, recarregar }: {
   arquivos: File[]; classes: { id: number; nome: string }[]; aoTerminar: () => void; recarregar: string[]
@@ -184,6 +190,28 @@ function RevisaoNota({ analise: a, classes, ocupado, prefixo, aoConfirmar, aoCan
   const [marcarEx, setMarcarEx] = useState(true)
   const ops = modo === 'so_saldo' && temPrevias ? a.extras_se_so_saldo : a.operacoes
   const liquido = a.liquido!
+  const wheel = (modo === 'so_saldo' && temPrevias ? a.wheel_extras : a.wheel) ?? []
+  const [wheelAj, setWheelAj] = useState<Record<string, AjusteWheel>>(() => Object.fromEntries(
+    [...(a.wheel ?? []), ...(a.wheel_extras ?? [])].map((p) => [p.ticker_opcao, { incluir: true, strike: p.strike ?? '', premio: p.premio }])))
+  const [pedirStrikes, setPedirStrikes] = useState<PropostaWheel[] | null>(null)
+  const ajustar = (t: string, campos: Partial<AjusteWheel>) => setWheelAj((w) => ({ ...w, [t]: { ...w[t], ...campos } }))
+  const semStrike = wheel.filter((p) => wheelAj[p.ticker_opcao]?.incluir && !((lerNumero(wheelAj[p.ticker_opcao].strike) ?? 0) > 0))
+
+  function enviar() {
+    if (semStrike.length) return setPedirStrikes(semStrike)
+    if (wheel.some((p) => wheelAj[p.ticker_opcao]?.incluir && lerNumero(wheelAj[p.ticker_opcao].premio) === null))
+      return avisarErro('Informe o prêmio unitário das opções que entram na Wheel.')
+    aoConfirmar({
+      previas, saldo_antigo: antigo, modo,
+      classes: Object.fromEntries(Object.entries(classesNovos).map(([t, v]) => [t, v ? Number(v) : null])),
+      valor_saldo: liquido.estimado ? (lancarSaldo ? Number(valor) : null) : null,
+      marcar_exercicios: marcarEx,
+      wheel: Object.fromEntries(wheel.map((p) => {
+        const w = wheelAj[p.ticker_opcao]
+        return [p.ticker_opcao, { incluir: w.incluir, strike: lerNumero(w.strike), premio: lerNumero(w.premio) }]
+      })),
+    })
+  }
 
   return (
     <Modal opened onClose={aoCancelar} size="xl" centered closeOnClickOutside={false}
@@ -226,6 +254,38 @@ function RevisaoNota({ analise: a, classes, ocupado, prefixo, aoConfirmar, aoCan
           )}
         </Secao>
 
+        {(wheel.length > 0 || (a.wheel_avisos?.length ?? 0) > 0) && (
+          <Secao titulo="Controle Wheel"
+            descricao="Opções vendidas de ativos da Wheel entram automaticamente. Rolagem (recompra + nova venda do mesmo ativo e tipo, com qualquer strike): prêmio = venda − recompra, podendo ser negativo. Strike real buscado no Opções.net.">
+            <Stack gap="sm">
+              {wheel.map((p) => {
+                const w = wheelAj[p.ticker_opcao]
+                const premioN = lerNumero(w.premio)
+                const total = premioN !== null ? premioN * p.quantidade : null
+                return (
+                  <Group key={p.ticker_opcao} align="flex-end" wrap="nowrap" gap="sm">
+                    <Checkbox checked={w.incluir} onChange={(e) => ajustar(p.ticker_opcao, { incluir: e.currentTarget.checked })} mb={8} />
+                    <Stack gap={0} style={{ flex: 1, opacity: w.incluir ? 1 : 0.5 }}>
+                      <Text size="sm" fw={600}>{p.tipo_opcao} {p.ticker_opcao} · {p.ativo} · {p.vencimento} · {p.quantidade} un.</Text>
+                      <Text size="xs" c="dimmed">
+                        {p.rolagem_de.length
+                          ? <>Rolagem de {p.rolagem_de.join(', ')}: venda {moeda(p.valor_venda)} − recompra {moeda(p.custo_recompra)}</>
+                          : <>Venda: {moeda(p.valor_venda)}</>}
+                        {total !== null && <> → <b style={{ color: total < 0 ? 'var(--cor-negativo)' : 'var(--cor-positivo)' }}>{moeda(total)}</b></>}
+                      </Text>
+                    </Stack>
+                    <NumberInput label="Strike" value={w.strike} onChange={(v) => ajustar(p.ticker_opcao, { strike: v })} disabled={!w.incluir}
+                      decimalSeparator="," decimalScale={2} min={0} w={100} hideControls error={w.incluir && !((lerNumero(w.strike) ?? 0) > 0) ? 'informe' : undefined} />
+                    <NumberInput label="Prêmio unit." value={w.premio} onChange={(v) => ajustar(p.ticker_opcao, { premio: v })} disabled={!w.incluir}
+                      decimalSeparator="," decimalScale={4} w={110} hideControls />
+                  </Group>
+                )
+              })}
+              {a.wheel_avisos?.map((t, i) => <Text key={i} size="xs" c="var(--cor-alerta)">{t}</Text>)}
+            </Stack>
+          </Secao>
+        )}
+
         {(a.tickers_novos?.length ?? 0) > 0 && (
           <Secao titulo="Ativos ainda não cadastrados" descricao="Escolha a classe para cadastrá-los agora, ou deixe em branco para pular o ticker.">
             <Stack gap="xs">
@@ -262,14 +322,24 @@ function RevisaoNota({ analise: a, classes, ocupado, prefixo, aoConfirmar, aoCan
 
         <Group justify="flex-end">
           <Button variant="default" onClick={aoCancelar} disabled={ocupado}>Cancelar esta nota</Button>
-          <Button loading={ocupado} onClick={() => aoConfirmar({
-            previas, saldo_antigo: antigo, modo,
-            classes: Object.fromEntries(Object.entries(classesNovos).map(([t, v]) => [t, v ? Number(v) : null])),
-            valor_saldo: liquido.estimado ? (lancarSaldo ? Number(valor) : null) : null,
-            marcar_exercicios: marcarEx,
-          })}>Confirmar e salvar na carteira real</Button>
+          <Button loading={ocupado} onClick={enviar}>Confirmar e salvar na carteira real</Button>
         </Group>
       </Stack>
+
+      <Modal opened={!!pedirStrikes} onClose={() => setPedirStrikes(null)} centered size="md" title={<Text fw={700}>Informe o strike</Text>}>
+        <Stack>
+          <Text size="sm" c="dimmed">Não consegui confirmar no Opções.net o strike destas opções (com vencimento batendo com a nota). Informe o strike real — o número do ticker nem sempre é o strike.</Text>
+          {pedirStrikes?.map((p, i) => (
+            <NumberInput key={p.ticker_opcao} data-autofocus={i === 0 || undefined} label={`${p.tipo_opcao} ${p.ticker_opcao} · ${p.ativo} · ${p.vencimento}`}
+              value={wheelAj[p.ticker_opcao].strike} onChange={(v) => ajustar(p.ticker_opcao, { strike: v })}
+              decimalSeparator="," decimalScale={2} min={0} hideControls />
+          ))}
+          <Group justify="flex-end">
+            <Button variant="default" onClick={() => setPedirStrikes(null)}>Voltar</Button>
+            <Button disabled={semStrike.length > 0} onClick={() => { setPedirStrikes(null); enviar() }}>Continuar</Button>
+          </Group>
+        </Stack>
+      </Modal>
     </Modal>
   )
 }

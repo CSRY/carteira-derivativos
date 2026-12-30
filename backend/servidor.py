@@ -50,7 +50,7 @@ async def ciclo_de_vida(app: FastAPI):
 
 
 def criar_app() -> FastAPI:
-    app = FastAPI(title="Carteira & Derivativos", lifespan=ciclo_de_vida, docs_url="/api/docs",
+    app = FastAPI(title="Nexus", lifespan=ciclo_de_vida, docs_url="/api/docs",
                   openapi_url="/api/openapi.json")
 
     @app.exception_handler(ValueError)

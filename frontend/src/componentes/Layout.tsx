@@ -58,7 +58,7 @@ export function CartaoValor({ rotulo, valor, detalhe, cor, icone, destaque, aoCl
       <Text fw={700} size={destaque ? 'clamp(1.1rem, 1.25vw, 1.6rem)' : '1.25rem'} mt={6} c={cor} style={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
         {valor}
       </Text>
-      {detalhe && <Text size="xs" c="dimmed" mt={2}>{detalhe}</Text>}
+      {detalhe && <Text component="div" size="xs" c="dimmed" mt={2}>{detalhe}</Text>}
     </Card>
   )
 }

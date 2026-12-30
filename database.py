@@ -1,11 +1,13 @@
 import calendar
+import os
 import re
 import sqlite3
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent / "carteira.db"
+# CARTEIRA_DB (testes): usa uma cópia do banco desde o import, em qualquer script
+DB_PATH = Path(os.environ["CARTEIRA_DB"]) if os.environ.get("CARTEIRA_DB") else Path(__file__).parent / "carteira.db"
 
 CLASSES_PADRAO = ["Ação", "FII", "ETF", "BDR", "Renda Fixa", "Outro"]
 MARGEM_RECOMENDACAO_PADRAO = 5.0
@@ -862,10 +864,13 @@ def remover_lote(lote_id: int):
     conn.close()
 
 
-def atualizar_lote(lote_id: int, preco: float = None, quantidade: int = None):
+def atualizar_lote(lote_id: int, preco: float = None, quantidade: int = None, data_compra: str = None):
     campos = []
     valores = []
 
+    if data_compra is not None:
+        campos.append("data_compra = ?")
+        valores.append(data_compra)
     if preco is not None:
         campos.append("preco = ?")
         valores.append(preco)
@@ -922,24 +927,54 @@ def _calcular_lotes_restantes_apos_vendas(ticker: str) -> list[dict]:
     comportamento real: quando você segue a recomendação e vende, o
     aplicativo para de recomendar vender de novo o que você já vendeu.
     """
-    lotes = listar_lotes(ticker)
+    return _consumir_vendas(listar_lotes(ticker))[0]
 
-    compras = [
-        {"preco": l["preco"], "quantidade": l["quantidade"], "data_compra": l["data_compra"]}
-        for l in lotes if l["operacao"] == "Compra"
-    ]
-    total_vendido = sum(l["quantidade"] for l in lotes if l["operacao"] == "Venda")
 
-    compras_ordenadas = sorted(compras, key=lambda c: c["preco"])
+def _consumir_vendas(lotes: list[dict]) -> tuple[list[dict], list[dict]]:
+    """
+    Percorre os lotes em ordem de data: cada venda consome, entre os lotes
+    comprados ATÉ a data dela, os de menor preço. Uma compra feita depois da
+    venda nunca é "vendida" por ela. No mesmo dia, as compras entram antes.
 
-    for compra in compras_ordenadas:
-        if total_vendido <= 0:
-            break
-        consumido = min(compra["quantidade"], total_vendido)
-        compra["quantidade"] -= consumido
-        total_vendido -= consumido
+    Se uma venda tiver mais cotas do que havia na carteira naquela data
+    (quase sempre data digitada errada), o que faltou é descontado no fim dos
+    lotes que sobraram (menor preço primeiro), para a quantidade final bater, e
+    a venda volta em "inconsistentes" para a tela avisar.
+    Retorna (lotes de compra restantes, vendas inconsistentes).
+    """
+    ordem = sorted(lotes, key=lambda l: (l["data_compra"], l["operacao"] != "Compra", l.get("id") or 0))
+    vivos: list[dict] = []
+    inconsistentes: list[dict] = []
+    sem_lastro = 0
 
-    return [c for c in compras_ordenadas if c["quantidade"] > 0]
+    def consumir(quantidade):
+        for compra in sorted(vivos, key=lambda c: c["preco"]):
+            if quantidade <= 0:
+                break
+            consumido = min(compra["quantidade"], quantidade)
+            compra["quantidade"] -= consumido
+            quantidade -= consumido
+        return quantidade
+
+    for l in ordem:
+        if l["operacao"] == "Compra":
+            vivos.append({"preco": l["preco"], "quantidade": l["quantidade"], "data_compra": l["data_compra"]})
+            continue
+        disponivel = sum(c["quantidade"] for c in vivos)
+        faltou = consumir(l["quantidade"])
+        if faltou > 0:
+            sem_lastro += faltou
+            inconsistentes.append({"id": l.get("id"), "data": l["data_compra"], "quantidade": l["quantidade"],
+                                   "disponivel": disponivel})
+
+    if sem_lastro:
+        consumir(sem_lastro)
+    return [c for c in vivos if c["quantidade"] > 0], inconsistentes
+
+
+def vendas_inconsistentes(ticker: str) -> list[dict]:
+    """Vendas com mais cotas do que a carteira tinha na data delas (ver _consumir_vendas)."""
+    return _consumir_vendas(listar_lotes(ticker))[1]
 
 
 def _calcular_recomendacao_por_lotes(ticker: str, preco_atual: float, margem: float, lotes=None) -> dict:
@@ -1095,6 +1130,8 @@ def calcular_resumo_carteira(cotacoes: dict = None, margem_recomendacao: float =
     ativos = listar_ativos_cadastrados()
     exterior_por_ticker = obter_todos_exterior()
     margem_opcoes_por_ticker = obter_todos_margem_opcoes()
+    pvp_por_ticker = obter_todos_pvp()
+    margens_garantia = obter_todas_margens_garantia()
 
     linhas = []
     for ativo in ativos:
@@ -1139,6 +1176,11 @@ def calcular_resumo_carteira(cotacoes: dict = None, margem_recomendacao: float =
             "valor_manual": valor_manual,
             "recomendacao": rec["recomendacao"],
             "quantidade_sugerida": rec["quantidade_sugerida"],
+            "p_vp": (pvp_por_ticker.get(ativo["ticker"]) or {}).get("valor") if ativo["classe_nome"] == "FII" else None,
+            "p_vp_data": (pvp_por_ticker.get(ativo["ticker"]) or {}).get("data") if ativo["classe_nome"] == "FII" else None,
+            "margem_percentual": percentual_margem(ativo["ticker"], ativo["classe_nome"], margens_garantia),
+            "margem_valor": (round(valor_atual * percentual_margem(ativo["ticker"], ativo["classe_nome"], margens_garantia), 2)
+                             if percentual_margem(ativo["ticker"], ativo["classe_nome"], margens_garantia) is not None else None),
             "status_periodo_fii": periodo["status"],
             "tag_periodo_fii": periodo["tag"],
             "valor_investido": posicao["valor_investido"],
@@ -1325,6 +1367,65 @@ def calcular_status_periodo_fii(ticker: str) -> dict:
 
 # ---------- Comparação: P/VP (FIIs) ----------
 
+# O simulador da B3 não aceita FIIs na aba Garantias: margem estimada fixa (estimativa do usuário).
+MARGEM_FII_ESTIMADA = 0.75
+
+
+def percentual_margem(ticker: str, classe: str | None, margens: dict) -> float | None:
+    """Parte do valor do ativo que conta como margem: FII = 75% fixo; outros = o do simulador (ou None)."""
+    if classe == "FII":
+        return MARGEM_FII_ESTIMADA
+    return (margens.get(ticker) or {}).get("percentual")
+
+
+def criar_tabela_margem_garantia():
+    """Percentual de cada ativo aceito como garantia (margem) pelo simulador da B3 (aba Garantias)."""
+    conn = conectar()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS margem_garantia (
+            ticker TEXT PRIMARY KEY,
+            aceito INTEGER NOT NULL,
+            percentual REAL,          -- garantia ÷ (quantidade × fechamento anterior)
+            valor_garantia REAL,      -- R$ que o simulador deu para a quantidade consultada
+            quantidade REAL,
+            preco_referencia REAL,
+            data_preco TEXT,
+            data_consulta TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def salvar_margem_garantia(ticker: str, aceito: bool, percentual: float | None, valor_garantia: float | None,
+                           quantidade: float | None, preco_referencia: float | None, data_preco: str | None):
+    criar_tabela_margem_garantia()
+    conn = conectar()
+    conn.execute("""
+        INSERT INTO margem_garantia (ticker, aceito, percentual, valor_garantia, quantidade, preco_referencia,
+                                     data_preco, data_consulta)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(ticker) DO UPDATE SET aceito = excluded.aceito, percentual = excluded.percentual,
+            valor_garantia = excluded.valor_garantia, quantidade = excluded.quantidade,
+            preco_referencia = excluded.preco_referencia, data_preco = excluded.data_preco,
+            data_consulta = excluded.data_consulta
+    """, (ticker.upper(), 1 if aceito else 0, percentual, valor_garantia, quantidade, preco_referencia,
+          data_preco, datetime.now().isoformat(timespec="seconds")))
+    conn.commit()
+    conn.close()
+
+
+def obter_todas_margens_garantia() -> dict:
+    """{ticker: {aceito, percentual, valor_garantia, quantidade, preco_referencia, data_preco, data_consulta}}"""
+    conn = conectar()
+    try:
+        linhas = conn.execute("SELECT * FROM margem_garantia").fetchall()
+    except sqlite3.OperationalError:
+        linhas = []
+    conn.close()
+    return {r["ticker"]: {**dict(r), "aceito": bool(r["aceito"])} for r in linhas}
+
+
 def criar_tabela_pvp():
     conn = conectar()
     cursor = conn.cursor()
@@ -1352,6 +1453,17 @@ def salvar_pvp(ticker: str, valor: float | None):
     """, (ticker.upper(), valor, datetime.now().isoformat()))
     conn.commit()
     conn.close()
+
+
+def obter_todos_pvp() -> dict:
+    """{ticker: {"valor", "data"}} do último P/VP salvo (atualizado na Comparação > FIIs)."""
+    conn = conectar()
+    try:
+        linhas = conn.execute("SELECT ticker, valor, data_atualizacao FROM pvp_ativos").fetchall()
+    except sqlite3.OperationalError:  # tabela ainda não criada
+        linhas = []
+    conn.close()
+    return {r["ticker"]: {"valor": r["valor"], "data": (r["data_atualizacao"] or "")[:10] or None} for r in linhas}
 
 
 # ---------- Dividendos (FIIs e Ações) -- histórico completo, protegido contra redundância ----------
@@ -1524,6 +1636,38 @@ def obter_resumo_ativo(ticker: str) -> str:
     resultado = cursor.fetchone()
     conn.close()
     return resultado["resumo"] if resultado and resultado["resumo"] else ""
+
+
+# ---------- Resumo do ativo escrito pela IA (o que a empresa faz, o que o fundo/ETF tem) ----------
+
+def criar_tabela_resumo_ia():
+    conn = conectar()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS resumo_ia_ativo (
+            ticker TEXT PRIMARY KEY,
+            texto TEXT NOT NULL,
+            data_atualizacao TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def obter_resumo_ia(ticker: str) -> dict | None:
+    conn = conectar()
+    r = conn.execute("SELECT texto, data_atualizacao FROM resumo_ia_ativo WHERE ticker = ?", (ticker.upper(),)).fetchone()
+    conn.close()
+    return dict(r) if r else None
+
+
+def salvar_resumo_ia(ticker: str, texto: str):
+    conn = conectar()
+    conn.execute("""
+        INSERT INTO resumo_ia_ativo (ticker, texto, data_atualizacao) VALUES (?, ?, ?)
+        ON CONFLICT(ticker) DO UPDATE SET texto = excluded.texto, data_atualizacao = excluded.data_atualizacao
+    """, (ticker.upper(), texto.strip(), datetime.now().isoformat(timespec="seconds")))
+    conn.commit()
+    conn.close()
 
 
 # ---------- Classe/Setor da Ação (dentro da carteira do usuário) ----------
@@ -2277,6 +2421,20 @@ def criar_tabela_wheel():
             data_cadastro TEXT NOT NULL
         )
     """)
+    # Recompras importadas sem nova venda na mesma nota: o custo é descontado da próxima
+    # venda do mesmo ativo/tipo (a opção antiga não é alterada)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS wheel_recompras_pendentes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ativo TEXT NOT NULL,
+            tipo_opcao TEXT NOT NULL,
+            ticker_opcao TEXT NOT NULL,
+            quantidade INTEGER NOT NULL,
+            valor REAL NOT NULL,
+            data TEXT NOT NULL,
+            usada_em INTEGER
+        )
+    """)
     conn.commit()
 
     # Migração (uma única vez): quem já tinha lançamentos no Wheel começa com esses ativos na lista
@@ -2299,6 +2457,42 @@ def criar_tabela_wheel():
     if "nota_exercicio" not in [r[1] for r in cursor.fetchall()]:
         cursor.execute("ALTER TABLE wheel_operacoes ADD COLUMN nota_exercicio TEXT")
         conn.commit()
+    conn.close()
+
+
+def listar_recompras_pendentes() -> list[dict]:
+    conn = conectar()
+    r = [dict(x) for x in conn.execute(
+        "SELECT * FROM wheel_recompras_pendentes WHERE usada_em IS NULL ORDER BY data, id").fetchall()]
+    conn.close()
+    return r
+
+
+def adicionar_recompra_pendente(ativo: str, tipo_opcao: str, ticker_opcao: str, quantidade: int, valor: float, data_iso: str) -> int:
+    conn = conectar()
+    cur = conn.execute("""
+        INSERT INTO wheel_recompras_pendentes (ativo, tipo_opcao, ticker_opcao, quantidade, valor, data)
+        VALUES (?, ?, ?, ?, ?, ?)
+    """, (ativo.upper(), tipo_opcao, ticker_opcao.upper(), quantidade, valor, data_iso))
+    conn.commit()
+    conn.close()
+    return cur.lastrowid
+
+
+def marcar_recompras_usadas(ids: list[int], operacao_id: int):
+    if not ids:
+        return
+    conn = conectar()
+    conn.executemany("UPDATE wheel_recompras_pendentes SET usada_em = ? WHERE id = ? AND usada_em IS NULL",
+                     [(operacao_id, i) for i in ids])
+    conn.commit()
+    conn.close()
+
+
+def remover_recompra_pendente(recompra_id: int):
+    conn = conectar()
+    conn.execute("DELETE FROM wheel_recompras_pendentes WHERE id = ? AND usada_em IS NULL", (recompra_id,))
+    conn.commit()
     conn.close()
 
 
@@ -2423,7 +2617,9 @@ def recalcular_lotes_wheel(ativo: str):
 
 
 def adicionar_operacao_wheel(tipo_opcao: str, ano: int, mes: int, semana: str, ativo: str,
-                             ticker_opcao: str | None, strike: float, quantidade: int, premio: float) -> int:
+                             ticker_opcao: str | None, strike: float, quantidade: int, premio: float,
+                             data_venda: str | None = None) -> int:
+    """data_venda (ISO): dia da venda -- na importação de nota, o pregão; manual = hoje."""
     ativo = ativo.strip().upper()
     conn = conectar()
     cursor = conn.cursor()
@@ -2435,7 +2631,7 @@ def adicionar_operacao_wheel(tipo_opcao: str, ano: int, mes: int, semana: str, a
           ticker_opcao.strip().upper() if ticker_opcao else None,
           strike, quantidade, premio, datetime.now().isoformat()))
     novo_id = cursor.lastrowid
-    cursor.execute("UPDATE wheel_operacoes SET data_venda = ? WHERE id = ?", (date.today().isoformat(), novo_id))
+    cursor.execute("UPDATE wheel_operacoes SET data_venda = ? WHERE id = ?", (data_venda or date.today().isoformat(), novo_id))
     conn.commit()
     conn.close()
     recalcular_lotes_wheel(ativo)
@@ -2459,6 +2655,29 @@ def atualizar_operacao_wheel(operacao_id: int, **campos):
         # Strike/quantidade de uma opção exercida mudaram -> refaz o lançamento no saldo
         if op["exercida"] and ({"strike", "quantidade"} & campos.keys()):
             _relancar_exercicio_no_saldo_se_existir(operacao_id)
+
+
+def trocar_ativo_operacao_wheel(operacao_id: int, novo_ativo: str):
+    """
+    Corrige o ativo de uma opção lançada no ativo errado. Os prêmios mudam de ciclo
+    (saem do ativo antigo e entram no novo), então os lotes dos dois são recalculados.
+    Opção já exercida não pode trocar: o lote e o saldo do exercício são do ativo antigo.
+    """
+    op = obter_operacao_wheel(operacao_id)
+    if not op:
+        raise ValueError("Operação não encontrada.")
+    novo_ativo = novo_ativo.strip().upper()
+    if op["exercida"]:
+        raise ValueError(f"Esta opção já foi exercida em {op['ativo']}. Desfaça o exercício antes de trocar o ativo.")
+    if novo_ativo == op["ativo"]:
+        return
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE wheel_operacoes SET ativo = ? WHERE id = ?", (novo_ativo, operacao_id))
+    conn.commit()
+    conn.close()
+    recalcular_lotes_wheel(op["ativo"])
+    recalcular_lotes_wheel(novo_ativo)
 
 
 def _relancar_exercicio_no_saldo_se_existir(operacao_id: int):
@@ -2926,6 +3145,30 @@ def criar_tabela_gastos():
     # Uma mesma compra (ex: 100 ações de um exercício) dividida entre vários aportes
     if "grupo_compra_aporte" not in colunas:
         cursor.execute("ALTER TABLE gastos ADD COLUMN grupo_compra_aporte TEXT")
+    # Vários ativos por aporte: cada linha é um ativo comprado (ou só escolhido) com o aporte.
+    # grupo liga as partes de uma mesma compra dividida entre vários aportes.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS gastos_aporte_itens (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            gasto_id INTEGER NOT NULL,
+            ticker TEXT NOT NULL,
+            quantidade REAL,
+            preco REAL,
+            grupo TEXT
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_aporte_itens_gasto ON gastos_aporte_itens (gasto_id)")
+    # Migração: o ativo único que ficava nas colunas do gasto vira um item (as colunas ficam vazias)
+    cursor.execute("""
+        INSERT INTO gastos_aporte_itens (gasto_id, ticker, quantidade, preco, grupo)
+        SELECT id, ativo_aporte, quantidade_aporte, preco_aporte, grupo_compra_aporte FROM gastos
+        WHERE ativo_aporte IS NOT NULL AND TRIM(ativo_aporte) != ''
+    """)
+    cursor.execute("""
+        UPDATE gastos SET ativo_aporte = NULL, quantidade_aporte = NULL, preco_aporte = NULL, grupo_compra_aporte = NULL
+        WHERE ativo_aporte IS NOT NULL OR quantidade_aporte IS NOT NULL OR preco_aporte IS NOT NULL
+           OR grupo_compra_aporte IS NOT NULL
+    """)
     conn.commit()
     conn.close()
 
@@ -3030,6 +3273,7 @@ def remover_gasto(gasto_id: int, remover_recorrencia_futura: bool = False):
             DELETE FROM gastos WHERE grupo_recorrencia = ? AND data_vencimento >= ? AND pago = 0
         """, (gasto["grupo_recorrencia"], gasto["data_vencimento"]))
     cursor.execute("DELETE FROM gastos WHERE id = ?", (gasto_id,))
+    cursor.execute("DELETE FROM gastos_aporte_itens WHERE gasto_id NOT IN (SELECT id FROM gastos)")
     _sincronizar_gasto_no_saldo(cursor, gasto_id)
     conn.commit()
     conn.close()
@@ -3120,58 +3364,26 @@ def nome_plano_investimento(descricao: str) -> str:
     return _SUFIXO_PARCELA_REGEX.sub("", descricao or "").strip()
 
 
-def definir_ativo_aporte(gasto_id: int, ticker: str | None, quantidade: float | None = None,
-                         preco_por_cota: float | None = None, aplicar_proximas: bool = False) -> int:
-    """
-    Registra a compra feita com o aporte (gasto da categoria Investimento): ativo de Meus Ativos,
-    quantidade de cotas e preço pago por cota. Com a compra registrada, o aporte é marcado como
-    pago (Investimento não mexe no Saldo Corretora).
-    Com aplicar_proximas=True, as próximas parcelas AINDA NÃO PAGAS do mesmo plano recebem o
-    mesmo ativo (sem quantidade/preço -- cada compra é registrada na sua parcela).
-    ticker=None desvincula. Retorna quantas linhas foram alteradas.
-    """
+def listar_itens_aporte(gasto_ids: list[int] | None = None) -> dict[int, list[dict]]:
+    """{gasto_id: [{"ticker", "quantidade", "preco", "grupo"}]} dos aportes (todos, ou só desses ids)."""
     conn = conectar()
     cursor = conn.cursor()
-    # Se este aporte fazia parte de uma compra dividida, ela deixa de valer para os outros também
-    cursor.execute("SELECT grupo_compra_aporte FROM gastos WHERE id = ?", (gasto_id,))
-    r = cursor.fetchone()
-    if r and r["grupo_compra_aporte"]:
-        cursor.execute("""
-            UPDATE gastos SET ativo_aporte = NULL, quantidade_aporte = NULL, preco_aporte = NULL,
-                              grupo_compra_aporte = NULL
-            WHERE grupo_compra_aporte = ? AND id != ?
-        """, (r["grupo_compra_aporte"], gasto_id))
-        cursor.execute("UPDATE gastos SET grupo_compra_aporte = NULL WHERE id = ?", (gasto_id,))
-    if ticker and quantidade and preco_por_cota:
-        cursor.execute("""
-            UPDATE gastos SET ativo_aporte = ?, quantidade_aporte = ?, preco_aporte = ?,
-                              pago = 1, data_pagamento = COALESCE(data_pagamento, ?)
-            WHERE id = ?
-        """, (ticker, quantidade, preco_por_cota, date.today().isoformat(), gasto_id))
+    if gasto_ids is None:
+        cursor.execute("SELECT * FROM gastos_aporte_itens ORDER BY gasto_id, id")
     else:
-        cursor.execute("""
-            UPDATE gastos SET ativo_aporte = ?, quantidade_aporte = NULL, preco_aporte = NULL WHERE id = ?
-        """, (ticker, gasto_id))
-    alteradas = cursor.rowcount
-    if aplicar_proximas:
-        alteradas += _aplicar_ativo_nas_proximas_parcelas(cursor, gasto_id, ticker)
-    conn.commit()
+        ids = list(gasto_ids) or [-1]
+        cursor.execute(f"SELECT * FROM gastos_aporte_itens WHERE gasto_id IN ({','.join('?' * len(ids))}) "
+                       "ORDER BY gasto_id, id", ids)
+    r = {}
+    for x in cursor.fetchall():
+        r.setdefault(x["gasto_id"], []).append({"ticker": x["ticker"], "quantidade": x["quantidade"],
+                                               "preco": x["preco"], "grupo": x["grupo"]})
     conn.close()
-    return alteradas
+    return r
 
 
-def _aplicar_ativo_nas_proximas_parcelas(cursor, gasto_id: int, ticker: str | None) -> int:
-    """As próximas parcelas AINDA NÃO PAGAS do mesmo plano recebem o mesmo ativo (sem compra)."""
-    cursor.execute("SELECT grupo_recorrencia, data_vencimento FROM gastos WHERE id = ?", (gasto_id,))
-    g = cursor.fetchone()
-    if not (g and g["grupo_recorrencia"]):
-        return 0
-    cursor.execute("""
-        UPDATE gastos SET ativo_aporte = ?, quantidade_aporte = NULL, preco_aporte = NULL,
-                          grupo_compra_aporte = NULL
-        WHERE grupo_recorrencia = ? AND data_vencimento > ? AND pago = 0 AND id != ?
-    """, (ticker, g["grupo_recorrencia"], g["data_vencimento"], gasto_id))
-    return cursor.rowcount
+def _tem_compra(item: dict) -> bool:
+    return bool(item.get("ticker") and item.get("quantidade") and item.get("preco"))
 
 
 def dividir_quantidade_por_valor(quantidade: float, valores: list[float]) -> list[float]:
@@ -3182,76 +3394,104 @@ def dividir_quantidade_por_valor(quantidade: float, valores: list[float]) -> lis
     return partes
 
 
+def registrar_aporte(gasto_ids: list[int], itens: list[dict], aplicar_proximas: bool = False) -> dict[int, list]:
+    """
+    Registra de uma vez o que foi comprado com um ou vários aportes (categoria Investimento).
+
+    itens: [{"ticker", "quantidade", "preco"}] -- vários ativos. Com quantidade e preço é uma compra;
+    sem os dois, só fica escolhido o ativo (ex.: parcela futura). Com vários aportes, a quantidade de
+    cada compra é dividida pelo valor de cada aporte (ex.: 100 cotas para aportes de R$ 1.000 e
+    R$ 500 -> 66,67 e 33,33) e as partes ficam ligadas. Aportes com compra ficam pagos (Investimento
+    não mexe no Saldo Corretora). itens vazio desvincula. Quem estava na mesma compra dividida e não
+    está mais na lista perde a compra. aplicar_proximas: as próximas parcelas não pagas do mesmo
+    plano recebem os mesmos ativos (sem quantidade).
+    Retorna {gasto_id: [(ticker, quantidade)]}.
+    """
+    import uuid
+
+    conn = conectar()
+    cursor = conn.cursor()
+    marcadores = ",".join("?" * len(gasto_ids)) or "NULL"
+    cursor.execute(f"SELECT id, valor, grupo_recorrencia, data_vencimento FROM gastos WHERE id IN ({marcadores})",
+                   list(gasto_ids))
+    linhas = {r["id"]: dict(r) for r in cursor.fetchall()}
+    ids = [i for i in dict.fromkeys(gasto_ids) if i in linhas]
+    if not ids:
+        conn.close()
+        return {}
+    marcadores = ",".join("?" * len(ids))
+
+    # Desfaz as compras divididas anteriores (quem saiu da lista fica sem aquela compra)
+    cursor.execute(f"SELECT DISTINCT grupo FROM gastos_aporte_itens WHERE gasto_id IN ({marcadores}) "
+                   "AND grupo IS NOT NULL", ids)
+    for (grupo,) in cursor.fetchall():
+        cursor.execute("DELETE FROM gastos_aporte_itens WHERE grupo = ?", (grupo,))
+    cursor.execute(f"DELETE FROM gastos_aporte_itens WHERE gasto_id IN ({marcadores})", ids)
+
+    itens = [i for i in itens if (i.get("ticker") or "").strip()]
+    grupo = uuid.uuid4().hex if len(ids) > 1 and any(_tem_compra(i) for i in itens) else None
+    valores = [linhas[i]["valor"] for i in ids]
+    resultado = {i: [] for i in ids}
+    for item in itens:
+        ticker = item["ticker"].strip().upper()
+        if _tem_compra(item):
+            partes = dividir_quantidade_por_valor(item["quantidade"], valores) if len(ids) > 1 else [item["quantidade"]]
+            for gasto_id, qtd in zip(ids, partes):
+                cursor.execute("INSERT INTO gastos_aporte_itens (gasto_id, ticker, quantidade, preco, grupo) "
+                               "VALUES (?, ?, ?, ?, ?)", (gasto_id, ticker, qtd, item["preco"], grupo))
+                resultado[gasto_id].append((ticker, qtd))
+        else:
+            for gasto_id in ids:
+                cursor.execute("INSERT INTO gastos_aporte_itens (gasto_id, ticker) VALUES (?, ?)", (gasto_id, ticker))
+                resultado[gasto_id].append((ticker, None))
+    if any(_tem_compra(i) for i in itens):
+        cursor.execute(f"UPDATE gastos SET pago = 1, data_pagamento = COALESCE(data_pagamento, ?) "
+                       f"WHERE id IN ({marcadores})", (date.today().isoformat(), *ids))
+
+    if aplicar_proximas:
+        tickers = list(dict.fromkeys(i["ticker"].strip().upper() for i in itens))
+        for gasto_id in ids:
+            g = linhas[gasto_id]
+            if not g["grupo_recorrencia"]:
+                continue
+            cursor.execute("SELECT id FROM gastos WHERE grupo_recorrencia = ? AND data_vencimento > ? AND pago = 0 "
+                           f"AND id NOT IN ({marcadores})", (g["grupo_recorrencia"], g["data_vencimento"], *ids))
+            for (prox,) in cursor.fetchall():
+                cursor.execute("DELETE FROM gastos_aporte_itens WHERE gasto_id = ?", (prox,))
+                cursor.executemany("INSERT INTO gastos_aporte_itens (gasto_id, ticker) VALUES (?, ?)",
+                                   [(prox, t) for t in tickers])
+    conn.commit()
+    conn.close()
+    return resultado
+
+
 def listar_aportes_para_dividir(gasto_id: int, dias: int = 45) -> list[dict]:
     """
-    Outros aportes (categoria Investimento) que podem dividir a mesma compra com este:
-    os que estão na mesma compra dividida e os sem compra registrada com vencimento até
-    `dias` dias antes/depois deste.
+    Outros aportes (categoria Investimento) que podem entrar na mesma compra que este: os que já
+    estão numa compra dividida com ele e os sem compra registrada com vencimento até `dias` dias
+    antes/depois deste. Cada um vem com "itens".
     """
     g = obter_gasto(gasto_id)
     if not g:
         return []
     venc = date.fromisoformat(g["data_vencimento"])
     inicio, fim = (venc - timedelta(days=dias)).isoformat(), (venc + timedelta(days=dias)).isoformat()
+    itens = listar_itens_aporte()
+    meus_grupos = {i["grupo"] for i in itens.get(gasto_id, []) if i["grupo"]}
     conn = conectar()
     cursor = conn.cursor()
-    cursor.execute("""
-        SELECT * FROM gastos
-        WHERE id != ? AND (
-            (grupo_compra_aporte IS NOT NULL AND grupo_compra_aporte = ?)
-            OR (quantidade_aporte IS NULL AND data_vencimento BETWEEN ? AND ?)
-        )
-        ORDER BY data_vencimento, id
-    """, (gasto_id, g.get("grupo_compra_aporte"), inicio, fim))
-    lista = [dict(r) for r in cursor.fetchall() if eh_investimento(r["categoria"])]
+    cursor.execute("SELECT * FROM gastos WHERE id != ? ORDER BY data_vencimento, id", (gasto_id,))
+    lista = []
+    for r in cursor.fetchall():
+        if not eh_investimento(r["categoria"]):
+            continue
+        dele = itens.get(r["id"], [])
+        junto = any(i["grupo"] in meus_grupos for i in dele if i["grupo"])
+        sem_compra = not any(_tem_compra(i) for i in dele)
+        if junto or (sem_compra and inicio <= r["data_vencimento"] <= fim):
+            lista.append({**dict(r), "itens": dele, "na_mesma_compra": junto})
     conn.close()
     return lista
-
-
-def registrar_compra_dividida(gasto_ids: list[int], ticker: str, quantidade: float,
-                              preco_por_cota: float, aplicar_proximas: bool = False) -> dict[int, float]:
-    """
-    Registra UMA compra (ticker, quantidade, preço por cota) como o investimento de vários aportes.
-    A quantidade é dividida proporcionalmente ao valor de cada aporte (ex: 100 ações para aportes
-    de R$ 1.000 e R$ 500 -> 66,67 e 33,33). Todos ficam pagos e ligados pela mesma compra; quem
-    estava na compra antes e não está mais na lista é desvinculado.
-    Retorna {gasto_id: quantidade}.
-    """
-    import uuid
-
-    conn = conectar()
-    cursor = conn.cursor()
-    marcadores = ",".join("?" * len(gasto_ids))
-    cursor.execute(f"SELECT id, valor, grupo_compra_aporte FROM gastos WHERE id IN ({marcadores})", gasto_ids)
-    linhas = {r["id"]: dict(r) for r in cursor.fetchall()}
-    ids = [i for i in gasto_ids if i in linhas]
-    if not ids:
-        conn.close()
-        return {}
-
-    # Desfaz as compras divididas anteriores desses aportes (membros que saíram ficam sem compra)
-    grupos_antigos = {linhas[i]["grupo_compra_aporte"] for i in ids if linhas[i]["grupo_compra_aporte"]}
-    for grupo in grupos_antigos:
-        cursor.execute(f"""
-            UPDATE gastos SET ativo_aporte = NULL, quantidade_aporte = NULL, preco_aporte = NULL,
-                              grupo_compra_aporte = NULL
-            WHERE grupo_compra_aporte = ? AND id NOT IN ({marcadores})
-        """, (grupo, *ids))
-
-    grupo = uuid.uuid4().hex if len(ids) > 1 else None
-    partes = dividir_quantidade_por_valor(quantidade, [linhas[i]["valor"] for i in ids])
-    hoje = date.today().isoformat()
-    for gasto_id, qtd in zip(ids, partes):
-        cursor.execute("""
-            UPDATE gastos SET ativo_aporte = ?, quantidade_aporte = ?, preco_aporte = ?,
-                              grupo_compra_aporte = ?, pago = 1, data_pagamento = COALESCE(data_pagamento, ?)
-            WHERE id = ?
-        """, (ticker, qtd, preco_por_cota, grupo, hoje, gasto_id))
-    if aplicar_proximas:
-        _aplicar_ativo_nas_proximas_parcelas(cursor, ids[0], ticker)
-    conn.commit()
-    conn.close()
-    return dict(zip(ids, partes))
 
 
 def calcular_resumo_investimentos(precos_atuais: dict) -> dict:
@@ -3273,6 +3513,7 @@ def calcular_resumo_investimentos(precos_atuais: dict) -> dict:
     cursor.execute("SELECT * FROM gastos ORDER BY data_vencimento, id")
     gastos = [dict(r) for r in cursor.fetchall() if eh_investimento(r["categoria"])]
     conn.close()
+    itens_por_gasto = listar_itens_aporte()
 
     planos = {}
     for g in gastos:
@@ -3285,25 +3526,26 @@ def calcular_resumo_investimentos(precos_atuais: dict) -> dict:
         })
         p["aportes_total"] += 1
         p["previsto"] += g["valor"]
-        if g["ativo_aporte"]:
-            p["ativos"].add(g["ativo_aporte"])
+        itens = itens_por_gasto.get(g["id"], [])
+        p["ativos"].update(i["ticker"] for i in itens)
         if not g["pago"]:
             if p["proximo_vencimento"] is None:
                 p["proximo_vencimento"] = g["data_vencimento"]
             continue
 
         p["aportes_pagos"] += 1
-        tem_compra = g["ativo_aporte"] and g["quantidade_aporte"] and g["preco_aporte"]
-        if tem_compra:
-            qtd = g["quantidade_aporte"]
-            p["aportado"] += qtd * g["preco_aporte"]
-            preco_atual = precos_atuais.get(g["ativo_aporte"])
-            if preco_atual:
-                p["valor_atual"] += qtd * preco_atual
-            else:
-                p["valor_atual"] += qtd * g["preco_aporte"]  # sem cotação: fica sem variação
-                p["sem_preco"] += 1
-            p["cotas"][g["ativo_aporte"]] = p["cotas"].get(g["ativo_aporte"], 0) + qtd
+        compras = [i for i in itens if _tem_compra(i)]
+        if compras:
+            for i in compras:
+                qtd = i["quantidade"]
+                p["aportado"] += qtd * i["preco"]
+                preco_atual = precos_atuais.get(i["ticker"])
+                if preco_atual:
+                    p["valor_atual"] += qtd * preco_atual
+                else:
+                    p["valor_atual"] += qtd * i["preco"]  # sem cotação: fica sem variação
+                    p["sem_preco"] += 1
+                p["cotas"][i["ticker"]] = p["cotas"].get(i["ticker"], 0) + qtd
         else:
             p["aportado"] += g["valor"]
             p["valor_atual"] += g["valor"]

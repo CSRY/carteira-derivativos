@@ -3,6 +3,7 @@
 import tempfile
 from pathlib import Path
 
+from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, HTTPException, UploadFile, File
 from pydantic import BaseModel
 
@@ -71,7 +72,8 @@ async def analisar_nota(arquivo: UploadFile = File(...)):
         caminho = Path(pasta) / "nota.pdf"
         caminho.write_bytes(await arquivo.read())
         try:
-            return nota.analisar(str(caminho), arquivo.filename)
+            # Em thread: a análise lê o PDF e busca strikes no Opções.net
+            return await run_in_threadpool(nota.analisar, str(caminho), arquivo.filename)
         except ValueError:
             raise
         except Exception as e:
@@ -85,6 +87,7 @@ class Decisoes(BaseModel):
     classes: dict[str, int | None] = {}
     valor_saldo: float | None = None
     marcar_exercicios: bool = False
+    wheel: dict[str, dict] = {}
 
 
 @rotas.post("/nota/{analise_id}/confirmar")

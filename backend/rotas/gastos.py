@@ -8,7 +8,7 @@ from pydantic import BaseModel
 from database import (
     CATEGORIAS_GASTOS, adicionar_gasto, atualizar_gasto, marcar_gasto_pago, remover_gasto, obter_gasto,
     listar_gastos_mes, calcular_resumo_gastos_mes, calcular_gastos_por_mes_ano, eh_investimento,
-    definir_ativo_aporte, calcular_resumo_investimentos, listar_aportes_para_dividir, registrar_compra_dividida,
+    calcular_resumo_investimentos, listar_aportes_para_dividir, registrar_aporte, listar_itens_aporte,
     dividir_quantidade_por_valor, calcular_resumo_carteira, listar_ativos_cadastrados,
 )
 from backend import cotacoes_estado
@@ -43,10 +43,13 @@ def _situacao(g: dict, hoje: str) -> str:
 def mes(ano: int, mes: int):
     hoje = date.today().isoformat()
     gastos = []
-    for g in listar_gastos_mes(ano, mes):
+    lista = listar_gastos_mes(ano, mes)
+    itens = listar_itens_aporte([g["id"] for g in lista])
+    for g in lista:
         g = dict(g)
         g["situacao"] = _situacao(g, hoje)
         g["investimento"] = eh_investimento(g["categoria"])
+        g["itens"] = itens.get(g["id"], [])
         gastos.append(g)
     resumo = calcular_resumo_gastos_mes(ano, mes)
     linhas_ano = calcular_gastos_por_mes_ano(ano)
@@ -132,12 +135,17 @@ def aporte(gasto_id: int):
     g = obter_gasto(gasto_id)
     if not g:
         nao_encontrado("Gasto")
-    outros = json_de(listar_aportes_para_dividir(gasto_id))
-    grupo = g.get("grupo_compra_aporte")
-    qtd = g.get("quantidade_aporte")
-    if qtd and grupo:  # quantidade da compra inteira, não só a parte deste aporte
-        qtd += sum(o["quantidade_aporte"] or 0 for o in outros if o.get("grupo_compra_aporte") == grupo)
-    return {"gasto": json_de(g), "outros": outros, "quantidade_compra": qtd,
+    outros = listar_aportes_para_dividir(gasto_id)
+    meus = listar_itens_aporte([gasto_id]).get(gasto_id, [])
+    juntos = [o for o in outros if o["na_mesma_compra"]]
+    itens = []
+    for i in meus:  # quantidade da compra inteira, não só a parte deste aporte
+        qtd = i["quantidade"]
+        if qtd and i["grupo"]:
+            qtd += sum(x["quantidade"] or 0 for o in juntos for x in o["itens"]
+                       if x["grupo"] == i["grupo"] and x["ticker"] == i["ticker"])
+        itens.append({"ticker": i["ticker"], "quantidade": qtd, "preco": i["preco"]})
+    return {"gasto": json_de({**g, "itens": meus}), "itens": itens, "outros": json_de(outros),
             "ativos": sorted(a["ticker"] for a in listar_ativos_cadastrados())}
 
 
@@ -151,34 +159,43 @@ def dividir(d: Divisao):
     return dividir_quantidade_por_valor(d.quantidade, d.valores)
 
 
-class Aporte(BaseModel):
-    ticker: str | None
+class ItemAporte(BaseModel):
+    ticker: str
     quantidade: float | None = None
     preco: float | None = None
+
+
+class Aporte(BaseModel):
+    itens: list[ItemAporte] = []
     outros: list[int] = []
     aplicar_proximas: bool = False
 
 
 @rotas.put("/{gasto_id}/aporte")
 def salvar_aporte(gasto_id: int, a: Aporte):
-    g = obter_gasto(gasto_id)
-    if not g:
-        nao_encontrado("Gasto")
-    if not eh_investimento(g["categoria"]):
-        raise HTTPException(400, "Esta opção é só para gastos da categoria 'Investimento'.")
-    if a.ticker is None:
-        definir_ativo_aporte(gasto_id, None, aplicar_proximas=a.aplicar_proximas)
-        return {"ok": True}
-    if (a.quantidade is None) != (a.preco is None):
-        raise HTTPException(400, "Preencha a quantidade E o valor pago por cota (ou deixe os dois em branco).")
-    if a.quantidade is not None and (a.quantidade <= 0 or a.preco <= 0):
-        raise HTTPException(400, "Use números maiores que zero (ex: 48 cotas a 10,35).")
-    if a.outros and a.quantidade is None:
-        raise HTTPException(400, "Para usar a mesma compra em vários aportes, preencha a quantidade e o valor por cota.")
-    if a.quantidade and (a.outros or g.get("grupo_compra_aporte")):
-        registrar_compra_dividida([gasto_id, *a.outros], a.ticker, a.quantidade, a.preco, aplicar_proximas=a.aplicar_proximas)
-    else:
-        definir_ativo_aporte(gasto_id, a.ticker, a.quantidade, a.preco, aplicar_proximas=a.aplicar_proximas)
+    """Um ou vários ativos comprados com este aporte e, opcionalmente, com outros aportes junto."""
+    ids = [gasto_id, *[i for i in a.outros if i != gasto_id]]
+    for i in ids:
+        g = obter_gasto(i)
+        if not g:
+            nao_encontrado("Gasto")
+        if not eh_investimento(g["categoria"]):
+            raise HTTPException(400, f"“{g['descricao']}” não é da categoria 'Investimento'.")
+    vistos = set()
+    for it in a.itens:
+        t = it.ticker.strip().upper()
+        if not t:
+            raise HTTPException(400, "Escolha o ativo de cada linha (ou remova a linha vazia).")
+        if t in vistos:
+            raise HTTPException(400, f"{t} aparece duas vezes: junte numa linha só.")
+        vistos.add(t)
+        if (it.quantidade is None) != (it.preco is None):
+            raise HTTPException(400, f"{t}: preencha a quantidade E o valor pago por cota (ou deixe os dois em branco).")
+        if it.quantidade is not None and (it.quantidade <= 0 or it.preco <= 0):
+            raise HTTPException(400, f"{t}: use números maiores que zero (ex: 48 cotas a 10,35).")
+    if len(ids) > 1 and not any(it.quantidade for it in a.itens):
+        raise HTTPException(400, "Para usar a compra em vários aportes, preencha a quantidade e o valor por cota.")
+    registrar_aporte(ids, [it.model_dump() for it in a.itens], aplicar_proximas=a.aplicar_proximas)
     return {"ok": True}
 
 
@@ -186,7 +203,10 @@ def salvar_aporte(gasto_id: int, a: Aporte):
 def exportar(ano: int, mes: int | None = None):
     linhas = []
     for m in ([mes] if mes else range(1, 13)):
-        for g in listar_gastos_mes(ano, m):
-            linhas.append({k: g.get(k) for k in ("data_vencimento", "descricao", "categoria", "valor", "pago",
-                                                 "ativo_aporte", "quantidade_aporte", "preco_aporte")})
+        lista = listar_gastos_mes(ano, m)
+        itens = listar_itens_aporte([g["id"] for g in lista])
+        for g in lista:
+            linha = {k: g.get(k) for k in ("data_vencimento", "descricao", "categoria", "valor", "pago")}
+            linha["itens"] = itens.get(g["id"], [])
+            linhas.append(linha)
     return json_de(linhas)

@@ -28,7 +28,7 @@ _DEF = {
                 detalhe=ac._detalhe_fii, editaveis=False),
     "etf": dict(indicadores=ac.INDICADORES_ETFS, explicacoes=ac.EXPLICACOES_ETFS, ignorar=cd.IGNORAR_ETF,
                 so_para=cd.SO_PARA_ETF, priorizar=cd.PRIORIZAR_ETF, grafico_padrao="ret_12m",
-                detalhe=ac._detalhe_etf, editaveis=False),
+                detalhe=ac._detalhe_etf, editaveis=True),  # só o NAV é editável
 }
 
 
@@ -107,8 +107,41 @@ def linhas(classe: str, resultado: dict) -> dict:
             "ipca": _limpo(resultado.get("ipca")), "usar_ia": cd.usar_correcoes_ia()}
 
 
+def _editar_nav(ticker: str, texto: str):
+    """NAV do ETF: '164,62' (data do último preço salvo) ou '164,62 28/12/2026'. Vazio volta ao automático."""
+    partes = (texto or "").replace("R$", "").split()
+    if not partes:
+        return cd.definir_nav_manual(ticker, None, None)
+    try:
+        nav = float(partes[0].replace(".", "").replace(",", ".") if "," in partes[0] else partes[0])
+    except ValueError:
+        raise ValueError("Digite o NAV por cota e, se quiser, a data (ex: 164,62 28/12/2026).")
+    if nav <= 0:
+        raise ValueError("O NAV precisa ser maior que zero.")
+    if len(partes) > 1:
+        d = partes[1].split("/")
+        try:
+            ano = int(d[2]) if len(d) > 2 else date.today().year
+            data_nav = date(ano + 2000 if ano < 100 else ano, int(d[1]), int(d[0]))
+        except (ValueError, IndexError):
+            raise ValueError("Data inválida: use DD/MM/AAAA (ex: 164,62 28/12/2026).")
+        if data_nav > date.today():
+            raise ValueError("A data do NAV não pode ser no futuro.")
+        data_iso = data_nav.isoformat()
+    else:
+        dados, _ = cd.carregar_dados("etf")
+        data_iso = (dados.get(ticker) or {}).get("data")
+        if not data_iso:  # ETF fora da carteira (Explorar)
+            import dados_mercado
+            data_iso = (dados_mercado.fonte("etf")[0].get(ticker) or {}).get("data")
+        data_iso = data_iso or date.today().isoformat()
+    cd.definir_nav_manual(ticker, nav, data_iso)
+
+
 def editar_valor_acao(ticker: str, chave: str, texto: str):
-    """Lucro projetado (R$ bi) ou payout (%); vazio volta ao automático. ValueError -> 400."""
+    """Lucro projetado (R$ bi) ou payout (%) das ações; NAV dos ETFs. Vazio volta ao automático. ValueError -> 400."""
+    if chave == "nav":
+        return _editar_nav(ticker.upper(), texto)
     texto = (texto or "").replace(" ", "").replace("%", "").replace("R$", "").replace("bi", "")
     if chave not in ("lucro_proj", "payout"):
         raise ValueError("Só o lucro projetado e o payout podem ser digitados.")

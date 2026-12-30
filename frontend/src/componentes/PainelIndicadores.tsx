@@ -42,9 +42,11 @@ function aplica(m: MetaPainel, chave: string, categoria?: string | null) {
   return !(chave in m.so_para) || (!!categoria && m.so_para[chave].includes(categoria))
 }
 
-export function PainelIndicadores({ meta, dados, carregando, textoVazio, textoSemDados, topo, aoEditar }: {
+export function PainelIndicadores({ meta, dados, carregando, textoVazio, textoSemDados, topo, aoEditar, acaoDetalhe }: {
   meta: MetaPainel; dados: DadosPainel | undefined; carregando?: boolean; textoVazio: string; textoSemDados: string
   topo?: ReactNode; aoEditar?: (ticker: string, chave: string, texto: string) => Promise<boolean>
+  /** botão(ões) no quadro de detalhe, para o ativo selecionado (ex.: corrigir com IA só ele) */
+  acaoDetalhe?: (l: LinhaInd | null) => ReactNode
 }) {
   const c = useCores()
   const [preferidos, setPreferidos] = useState<Set<string>>(() => new Set(meta.preferidos))
@@ -197,7 +199,8 @@ export function PainelIndicadores({ meta, dados, carregando, textoVazio, textoSe
                 const i = ind[campo]
                 if (!i?.editavel || !aoEditar) return
                 const v = l[campo]
-                const texto = typeof v !== 'number' ? '' : i.formato === 'bilhoes' ? numero(v / 1e9, 2) : i.pct ? numero(v * 100, 2) : numero(v, 2)
+                let texto = typeof v !== 'number' ? '' : i.formato === 'bilhoes' ? numero(v / 1e9, 2) : i.pct ? numero(v * 100, 2) : numero(v, 2)
+                if (campo === 'nav' && texto && l.nav_data) texto += ' ' + String(l.nav_data).split('-').reverse().join('/')
                 setEdicao({ ticker: l.ticker, chave: campo, texto })
               }} />
           </Secao>
@@ -227,7 +230,7 @@ export function PainelIndicadores({ meta, dados, carregando, textoVazio, textoSe
                 </>
               )}
             </Secao>
-            <Secao titulo="Detalhe do ativo selecionado">
+            <Secao titulo="Detalhe do ativo selecionado" acoes={acaoDetalhe?.(selecionada)}>
               {selecionada ? <Code block style={{ whiteSpace: 'pre-wrap', fontSize: 12, background: 'transparent', padding: 0 }}>{selecionada.detalhe}</Code>
                 : <Text size="sm" c="dimmed">Selecione um ativo na tabela.</Text>}
             </Secao>
@@ -237,9 +240,11 @@ export function PainelIndicadores({ meta, dados, carregando, textoVazio, textoSe
       {edicao && (
         <Modal opened onClose={() => setEdicao(null)} centered size="sm" title={<Text fw={700}>{edicao.ticker} — {ind[edicao.chave].rotulo}</Text>}>
           <Stack>
-            <Text size="sm" c="dimmed">{edicao.chave === 'lucro_proj' ? 'Em R$ bilhões (ex: 12,5).' : 'Em % (ex: 45).'} Deixe vazio para voltar ao automático.</Text>
+            <Text size="sm" c="dimmed">{edicao.chave === 'lucro_proj' ? 'Em R$ bilhões (ex: 12,5).'
+              : edicao.chave === 'nav' ? 'NAV por cota e a data dele, do site da gestora (ex: 164,62 28/12/2026). Sem data, vale a do último preço. O prêmio/desconto usa o fechamento desse mesmo dia.'
+              : 'Em % (ex: 45).'} Deixe vazio para voltar ao automático.</Text>
             <TextInput data-autofocus value={edicao.texto} onChange={(e) => setEdicao({ ...edicao, texto: e.currentTarget.value })}
-              rightSection={<Text size="xs" c="dimmed">{edicao.chave === 'lucro_proj' ? 'bi' : '%'}</Text>}
+              rightSection={edicao.chave === 'nav' ? undefined : <Text size="xs" c="dimmed">{edicao.chave === 'lucro_proj' ? 'bi' : '%'}</Text>}
               onKeyDown={async (e) => { if (e.key === 'Enter' && aoEditar && (await aoEditar(edicao.ticker, edicao.chave, edicao.texto))) setEdicao(null) }} />
             <Group justify="flex-end">
               <Button variant="default" onClick={() => setEdicao(null)}>Cancelar</Button>

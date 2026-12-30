@@ -37,7 +37,9 @@ _EXPLICACOES = {
             f"rendimento 12m ÷ (Tesouro IPCA+ + prêmio). {PREMISSAS}"),
     "etf": ("Retornos pelos preços ajustados (Yahoo Finance), num único download para todos os ETFs; CDI do Banco Central. "
             "Sharpe = (retorno 12m − CDI) ÷ volatilidade. Taxa de administração e patrimônio só existem para os ETFs "
-            "revisados pela IA na Comparação."),
+            "revisados pela IA na Comparação. Prêmio/desconto = preço ÷ NAV − 1 (mesma data); NAV automático do site "
+            "das gestoras que publicam (Investo, Nu Asset, Hashdex); para os outros, dois cliques em NAV ✎ para "
+            "digitar o do site da gestora."),
 }
 _COLUNAS = {
     "acao": [("categoria", "Categoria", 0), ("setor", "Setor", 0)],

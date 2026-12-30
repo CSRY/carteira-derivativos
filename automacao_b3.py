@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import tempfile
 
@@ -55,6 +56,8 @@ def montar_opcoes_para_b3(opcoes_simuladas: list[dict]) -> list[dict]:
             "ticker": op["ticker"],
             "quantidade_compra": qtd if qtd > 0 else 0,
             "quantidade_venda": abs(qtd) if qtd < 0 else 0,
+            "ativo_base": op.get("ativo_base"),
+            "tipo_opcao": op.get("tipo_opcao"),
         })
     return opcoes_b3
 
@@ -175,67 +178,196 @@ def _criar_perfil_sem_traducao() -> str:
     return perfil_dir
 
 
-def consultar_margem_b3(opcoes: list[dict], headless: bool = True) -> dict:
+MAX_POR_BLOCO = 20  # o simulador não aceita mais que 20 produtos em carteira
+ROTULO_SALDO = "Saldo (Déficit / Superávit)"
+ROTULO_GARANTIAS = "Valor das Garantias Depositadas"
+
+
+class _Sessao:
+    """Navegador (Playwright) aberto no simulador, reaproveitado entre vários cálculos."""
+
+    def __init__(self, headless: bool = True):
+        self.headless = headless
+
+    def __enter__(self):
+        from playwright.sync_api import sync_playwright  # carregado só quando usado
+        self._perfil = _criar_perfil_sem_traducao()
+        self._pw = sync_playwright().start()
+        self._ctx = self._pw.chromium.launch_persistent_context(
+            self._perfil, headless=self.headless, locale="pt-BR",
+            args=["--disable-features=Translate,TranslateUI", "--lang=pt-BR"])
+        self.page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
+        self.page.goto(URL_SIMULADOR)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self._ctx.close()
+            self._pw.stop()
+        finally:
+            shutil.rmtree(self._perfil, ignore_errors=True)
+
+    def limpar(self):
+        botao = self.page.locator("#bt_clean")
+        if botao.is_enabled():
+            botao.click()
+            # o simulador pede confirmação: "Tem certeza que deseja limpar a carteira?" -> SIM
+            sim = self.page.locator("modal-container button.btn-primary")
+            sim.wait_for(state="visible", timeout=5000)
+            sim.click()
+            self.page.locator("modal-container").wait_for(state="detached", timeout=5000)
+            self.page.wait_for_timeout(ESPERA_PADRAO_MS * 3)
+
+    def calcular(self) -> dict:
+        _clicar_calcular(self.page)
+        self.page.wait_for_selector("#tableResult", timeout=15000)
+        self.page.wait_for_timeout(ESPERA_APOS_CALCULAR_MS)
+        return _extrair_resultado(self.page)
+
+
+def _blocos_por_ativo(opcoes: list[dict], limite: int = MAX_POR_BLOCO) -> list[list[dict]]:
     """
-    opcoes: lista de dicts no formato:
-        {"ticker": "BOVAU174W1", "quantidade_compra": 1000, "quantidade_venda": 0}
+    Um bloco para cada ativo-objeto E tipo: opções BOVA só com opções BOVA, e calls nunca junto
+    com puts. Grupo com mais opções que o limite do simulador é dividido em pedaços de `limite`.
+    """
+    grupos = {}
+    for o in opcoes:
+        chave = (o.get("ativo_base") or o["ticker"][:4], o.get("tipo_opcao") or "?")
+        grupos.setdefault(chave, []).append(o)
+    blocos = []
+    for chave in sorted(grupos):
+        lista = grupos[chave]
+        blocos += [lista[i:i + limite] for i in range(0, len(lista), limite)]
+    return blocos
+
+
+def consultar_margem_b3(opcoes: list[dict], headless: bool = True, informar=None) -> dict:
+    """
+    opcoes: [{"ticker", "quantidade_compra", "quantidade_venda", "ativo_base"?, "tipo_opcao"?}]
         (use montar_opcoes_para_b3() para converter a partir de listar_opcoes(origem='simulada'))
 
-    headless=True (padrão): roda em segundo plano, sem abrir janela visível do navegador.
-
-    Retorna um dict com:
-        - "saldo_deficit_superavit": valor da linha "Saldo (Déficit / Superávit)"
-        - "detalhes": dict completo com todas as linhas [rótulo -> valor] da tabela
+    Calcula cada bloco (ativo-objeto + tipo, ver _blocos_por_ativo) separado, na mesma janela.
+    As margens de calls e de puts são contabilizadas de forma diferente, então NÃO são somadas:
+    Retorna {"por_tipo": {"CALL": {"saldo", "detalhes"}, "PUT": {...}},
+             "blocos": [{"ativo", "tipo", "opcoes", "saldo", "detalhes"}]}.
     """
     if not opcoes:
         return {"erro": "Nenhuma opção informada para consulta."}
+    blocos = _blocos_por_ativo(opcoes)
+    por_tipo, resumo = {}, []
+    with _Sessao(headless) as s:
+        _selecionar_opcao_sobre_acao(s.page)
+        for n, bloco in enumerate(blocos, 1):
+            ativo = bloco[0].get("ativo_base") or bloco[0]["ticker"][:4]
+            tipo = bloco[0].get("tipo_opcao") or "?"
+            if informar:
+                informar(f"Simulador B3: {ativo} {'compra' if tipo == 'CALL' else 'venda'} "
+                         f"(bloco {n} de {len(blocos)}, {len(bloco)} opções)...")
+            if n > 1:
+                s.limpar()
+                s.page.locator("#defaultRadio3").check()
+                s.page.wait_for_timeout(ESPERA_PADRAO_MS)
+            for opcao in bloco:
+                _adicionar_opcao(s.page, opcao["ticker"], opcao.get("quantidade_compra", 0), opcao.get("quantidade_venda", 0))
+            antes = _inicio_calculo(s.page)
+            _clicar_calcular(s.page)
+            s.page.wait_for_selector("#tableResult", timeout=15000)
+            for _ in range(30):  # espera o resultado NOVO, não o do bloco anterior
+                if _inicio_calculo(s.page) not in (None, antes):
+                    break
+                s.page.wait_for_timeout(500)
+            s.page.wait_for_timeout(ESPERA_APOS_CALCULAR_MS)
+            r = _extrair_resultado(s.page)
+            total = por_tipo.setdefault(tipo, {"saldo": 0.0, "detalhes": {}})
+            for k, v in r.items():
+                if v is not None:
+                    total["detalhes"][k] = round(total["detalhes"].get(k, 0.0) + v, 2)
+                else:
+                    total["detalhes"].setdefault(k, None)
+            total["saldo"] = total["detalhes"].get(ROTULO_SALDO)
+            resumo.append({"ativo": ativo, "tipo": tipo, "opcoes": len(bloco), "saldo": r.get(ROTULO_SALDO), "detalhes": r})
+    return {"por_tipo": por_tipo, "blocos": resumo}
 
-    perfil_dir = _criar_perfil_sem_traducao()
 
-    try:
-        from playwright.sync_api import sync_playwright  # carregado só quando usado
-        with sync_playwright() as playwright:
-            context = playwright.chromium.launch_persistent_context(
-                perfil_dir,
-                headless=headless,
-                locale="pt-BR",
-                args=[
-                    "--disable-features=Translate,TranslateUI",
-                    "--lang=pt-BR",
-                ],
-            )
+def _inicio_calculo(page) -> str | None:
+    """Carimbo "Início Cálculo" do último resultado (muda a cada cálculo novo)."""
+    m = re.search(r"Início Cálculo:\s*([\d/: ]+)", page.inner_text("body"))
+    return m.group(1).strip() if m else None
 
-            page = context.pages[0] if context.pages else context.new_page()
 
-            try:
-                page.goto(URL_SIMULADOR)
-                _selecionar_opcao_sobre_acao(page)
+def codigos_no_simulador(ticker: str) -> list[str]:
+    """
+    Códigos a tentar no simulador. ETFs de renda fixa aparecem com "ETF" no meio
+    (LFTS11 -> LFTSETF11, AUPO11 -> AUPOETF11); os de ações/exterior/cripto, com o código normal
+    (BOVA11, IVVB11, BITH11). Tenta o normal e, se não houver, a forma com ETF.
+    """
+    t = ticker.upper()
+    m = re.fullmatch(r"([A-Z0-9]{4})(\d{2})", t)
+    return [t, f"{m.group(1)}ETF{m.group(2)}"] if m and m.group(2) == "11" else [t]
 
-                for opcao in opcoes:
-                    _adicionar_opcao(
-                        page,
-                        opcao["ticker"],
-                        opcao.get("quantidade_compra", 0),
-                        opcao.get("quantidade_venda", 0),
-                    )
 
-                _clicar_calcular(page)
+def _adicionar_garantia(page, ticker: str, quantidade: int) -> str | None:
+    """Garantia (aba 'Garantias'). Retorna o código usado no simulador, ou None se o ativo não é aceito."""
+    campo = page.locator("#symbolSelect input[role='combobox']")
+    for codigo in codigos_no_simulador(ticker):
+        campo.click()
+        page.wait_for_timeout(ESPERA_PADRAO_MS)
+        campo.fill(codigo)
+        item = page.get_by_role("option", name=codigo, exact=True)
+        try:
+            item.wait_for(state="visible", timeout=4000)
+        except Exception:
+            campo.fill("")
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(ESPERA_PADRAO_MS)
+            continue
+        item.click()
+        page.wait_for_timeout(ESPERA_PADRAO_MS)
+        page.locator("#qtd1").fill(str(int(quantidade)))
+        page.wait_for_timeout(ESPERA_PADRAO_MS)
+        page.locator("#bt_add").click()
+        page.wait_for_timeout(ESPERA_PADRAO_MS * 2)
+        return codigo
+    return None
 
-                page.wait_for_selector("#tableResult", timeout=15000)
-                page.wait_for_timeout(ESPERA_APOS_CALCULAR_MS)
 
-                detalhes = _extrair_resultado(page)
-
-            finally:
-                context.close()
-
-    finally:
-        shutil.rmtree(perfil_dir, ignore_errors=True)
-
-    return {
-        "saldo_deficit_superavit": detalhes.get("Saldo (Déficit / Superávit)"),
-        "detalhes": detalhes,
-    }
+def consultar_garantias_b3(itens: list[dict], headless: bool = True, informar=None) -> dict:
+    """
+    Quanto cada ativo vale como garantia (margem) no simulador, aba "Garantias".
+    Cada ativo é calculado SOZINHO (a carteira do simulador é limpa antes de cada um), com a
+    quantidade informada (padrão 1): o "Valor das Garantias Depositadas" é a margem dessa quantidade.
+    itens: [{"ticker", "quantidade"?}].
+    Retorna {ticker: {"aceito": bool, "garantia": float|None, "quantidade": n, "codigo": código usado}}.
+    """
+    res = {}
+    with _Sessao(headless) as s:
+        s.page.wait_for_timeout(2500)
+        radio = s.page.locator("#defaultRadio4")
+        radio.wait_for(state="visible", timeout=20000)
+        radio.check()
+        s.page.wait_for_timeout(ESPERA_PADRAO_MS)
+        for n, it in enumerate(itens, 1):
+            t = it["ticker"].upper()
+            q = int(it.get("quantidade") or 1)
+            if informar:
+                informar(f"Simulador B3 (Garantias): {t} ({n} de {len(itens)})...")
+            s.limpar()
+            radio.check()
+            s.page.wait_for_timeout(ESPERA_PADRAO_MS)
+            codigo = _adicionar_garantia(s.page, t, q)
+            if not codigo:
+                res[t] = {"aceito": False, "garantia": None, "quantidade": q, "codigo": None}
+                continue
+            antes = _inicio_calculo(s.page)
+            _clicar_calcular(s.page)
+            for _ in range(30):  # espera o resultado NOVO (não o do ativo anterior)
+                if _inicio_calculo(s.page) not in (None, antes):
+                    break
+                s.page.wait_for_timeout(500)
+            s.page.wait_for_timeout(ESPERA_APOS_CALCULAR_MS)
+            valor = _extrair_resultado(s.page).get(ROTULO_GARANTIAS)
+            res[t] = {"aceito": True, "garantia": valor, "quantidade": q, "codigo": codigo}
+    return res
 
 
 if __name__ == "__main__":

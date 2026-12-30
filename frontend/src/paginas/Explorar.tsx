@@ -238,7 +238,7 @@ function PainelExplorar({ classe, meta, tickers, soComDados }: { classe: Classe;
     <PainelIndicadores meta={meta} dados={q.data} carregando={q.isFetching && !q.data}
       textoVazio="Marque ativos com ✓ na lista acima ou escolha “a lista exibida”."
       textoSemDados="Ainda sem dados de mercado: clique em “Atualizar dados de mercado”."
-      aoEditar={classe === 'acao' ? async (t, ch, tx) => { const ok = await editarValorAcao(t, ch, tx); if (ok) q.refetch(); return ok } : undefined} />
+      aoEditar={classe !== 'fii' ? async (t, ch, tx) => { const ok = await editarValorAcao(t, ch, tx); if (ok) q.refetch(); return ok } : undefined} />
   )
 }
 

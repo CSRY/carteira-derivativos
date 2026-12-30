@@ -2,7 +2,7 @@
 import { useState } from 'react'
 import {
   Button, Group, Stack, Text, TextInput, NumberInput, Select, Modal, Tabs, Badge, ActionIcon, Autocomplete, Alert,
-  Table, Divider,
+  Table, Divider, Tooltip,
 } from '@mantine/core'
 import { DateInput } from '@mantine/dates'
 import { modals } from '@mantine/modals'
@@ -73,6 +73,7 @@ export default function Wheel() {
         </Group>
         {d && <Text size="sm" c="dimmed">Ativos no Wheel: <b>{d.ativos_wheel.join(', ') || 'nenhum'}</b></Text>}
       </Group>
+      <RecomprasPendentes />
       {!d ? <Carregando /> : (
         <>
           <Grade min={210}>
@@ -154,6 +155,9 @@ function PainelSemana({ tipo, s, ano, mes, dados }: { tipo: Tipo; s: Semana; ano
       const texto = String(valor ?? '').trim()
       v = /^\d{4}-\d{2}-\d{2}$/.test(texto) ? texto : dataBrParaIso(texto)
       if (!v) return avisarErro('Use o formato DD/MM/AAAA.')
+    } else if (campo === 'ativo') {
+      v = String(valor ?? '').trim().toUpperCase()
+      if (!v || v === o.ativo) return
     } else if (campo !== 'ticker_opcao') {
       v = lerNumero(String(valor ?? ''))
       if (v === null) return avisarErro('Informe um valor válido.')
@@ -204,7 +208,7 @@ function PainelSemana({ tipo, s, ano, mes, dados }: { tipo: Tipo; s: Semana; ano
         </Group>
       </Secao>
       <Secao titulo={`${s.operacoes.length} opção(ões) vendida(s)`}
-        descricao="Dois cliques em Opção, Strike, Quantidade, Prêmio ou Venda para editar — se a opção já foi exercida, o preço em Meus Ativos é recalculado. Retorno a.a. = (prêmio ÷ strike) × 365 ÷ dias entre a venda e o vencimento."
+        descricao="Dois cliques em Ativo, Opção, Strike, Quantidade, Prêmio ou Venda para editar — se a opção já foi exercida, o preço em Meus Ativos é recalculado. Retorno a.a. = (prêmio ÷ strike) × 365 ÷ dias entre a venda e o vencimento."
         acoes={<>
           <Button size="xs" color="yellow" leftSection={<IconCheck size={14} />} disabled={!um || um.exercida} onClick={() => setExercer(um)}>
             Exercido ({tipo === 'PUT' ? 'comprar' : 'vender'} pelo strike)
@@ -216,7 +220,8 @@ function PainelSemana({ tipo, s, ano, mes, dados }: { tipo: Tipo; s: Semana; ano
         <Tabela<Op & { cor?: string }> linhas={s.operacoes.map((o) => ({ ...o, cor: o.exercida ? 'alerta' : undefined }))} selecao="varias" idDaLinha={(o) => String(o.id)}
           aoSelecionar={setSel} aoEditar={(o, c, v) => editar(o, c, v)} vazio="Nenhuma opção registrada nesta semana."
           colunas={[
-            col.texto('ativo', 'Ativo', { cellStyle: { fontWeight: 600 } }),
+            col.texto('ativo', 'Ativo', { editable: (p: any) => !p.data?.exercida, cellStyle: { fontWeight: 600 },
+              tooltipValueGetter: (p: any) => p.data?.exercida ? 'Opção exercida: desfaça o exercício para trocar o ativo' : 'Dois cliques para trocar o ativo' }),
             col.texto('ticker_opcao', 'Opção', { editable: true, valueFormatter: (p: any) => p.value || '—' }),
             col.moeda('strike', 'Strike', { editable: true, valueParser: (p: any) => p.newValue }),
             col.inteiro('quantidade', 'Quantidade', { editable: true, valueParser: (p: any) => p.newValue }),
@@ -360,7 +365,7 @@ function AtivosWheel({ ativos, sugestoes, aoFechar }: { ativos: string[]; sugest
   return (
     <Modal opened onClose={aoFechar} title={<Text fw={700}>Ativos do Wheel</Text>} centered>
       <Stack>
-        <Text size="sm" c="dimmed">Ativos usados na estratégia Wheel. As opções são lançadas manualmente aqui (a importação de nota não altera o Wheel). Em Derivativos, as opções destes ativos são agrupadas no ativo real.</Text>
+        <Text size="sm" c="dimmed">Ativos usados na estratégia Wheel. Ao importar uma nota, as opções vendidas destes ativos entram no Wheel automaticamente (rolagens com prêmio = venda − recompra); também dá para lançar manualmente. Em Derivativos, as opções destes ativos são agrupadas no ativo real.</Text>
         <Group align="flex-end" gap="xs">
           <Autocomplete label="Ativo" placeholder="ex: BBAS3" data={sugestoes.filter((s) => !ativos.includes(s))} value={ticker} onChange={(v) => setTicker(v.toUpperCase())} limit={30}
             onKeyDown={(e) => e.key === 'Enter' && adicionar()} style={{ flex: 1 }} />
@@ -417,5 +422,36 @@ function Resumo() {
           ]} />
       </Secao>
     </Stack>
+  )
+}
+
+// ---------- Recompras importadas sem nova venda (descontadas da próxima venda) ----------
+
+type Recompra = { id: number; ativo: string; tipo_opcao: string; ticker_opcao: string; quantidade: number; valor: number; data: string }
+
+function RecomprasPendentes() {
+  const q = useQuery({ queryKey: ['wheel-recompras'], queryFn: () => api.get<Recompra[]>('/wheel/recompras-pendentes') })
+  const { executar } = useAcao()
+  if (!q.data?.length) return null
+  function descartar(r: Recompra) {
+    modals.openConfirmModal({
+      title: 'Descartar recompra pendente?',
+      children: <Text size="sm">O custo de {moeda(r.valor)} da recompra de {r.ticker_opcao} não será descontado de nenhuma venda. Continuar?</Text>,
+      labels: { confirm: 'Descartar', cancel: 'Cancelar' }, confirmProps: { color: 'red' },
+      onConfirm: () => executar(() => api.delete(`/wheel/recompras-pendentes/${r.id}`), { recarregar: ['wheel-recompras'] }),
+    })
+  }
+  return (
+    <Nota cor="yellow" titulo="Recompras aguardando a próxima venda">
+      <Text size="sm" mb={4}>Estas recompras vieram de notas sem nova venda do mesmo ativo/tipo. O custo será descontado da próxima venda importada (a opção antiga não muda).</Text>
+      <Stack gap={2}>
+        {q.data.map((r) => (
+          <Group key={r.id} gap="xs">
+            <Text size="sm">{data(r.data)} · {r.tipo_opcao} {r.ticker_opcao} · {r.ativo} · {r.quantidade} un. · <b>{moeda(r.valor)}</b></Text>
+            <Tooltip label="Descartar"><ActionIcon size="sm" variant="subtle" color="red" onClick={() => descartar(r)}><IconX size={14} /></ActionIcon></Tooltip>
+          </Group>
+        ))}
+      </Stack>
+    </Nota>
   )
 }

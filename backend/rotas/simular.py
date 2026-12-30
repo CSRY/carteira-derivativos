@@ -1,5 +1,7 @@
 """Simular: posição simulada em opções, simulação monetária e consulta de margem no simulador da B3."""
 
+import os
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
@@ -10,6 +12,7 @@ from database import (
 )
 from opcoes_utils import interpretar_ticker_opcao
 from wheel_importacao import ajustar_ativo_base
+from strikes_opcoes_net import buscar_strikes
 from backend import tarefas
 from backend.util import json_de
 
@@ -29,6 +32,16 @@ def posicao(filtro: str = "ambas"):
         "resultado": calcular_resultado_financeiro_simulado(),
         "saldo_corretora": obter_saldo_corretora(),
     }
+
+
+@rotas.get("/strikes")
+def strikes():
+    """Strike real (Opções.net) de cada opção da simulação; carregado à parte para não atrasar a tabela."""
+    if os.environ.get("CARTEIRA_SEM_REDE") == "1":
+        return {}
+    opcoes = [dict(o) for o in listar_opcoes(origem="simulada")]
+    ajustar_ativo_base(opcoes, listar_ativos_wheel(), [a["ticker"] for a in listar_ativos_cadastrados()])
+    return buscar_strikes(opcoes)
 
 
 class Ajuste(BaseModel):
@@ -120,14 +133,15 @@ def validar(ticker: str):
 
 @rotas.post("/margem-b3")
 def margem_b3(filtro: str = "ambas"):
-    opcoes = listar_opcoes(origem="simulada", tipo_opcao=_TIPOS.get(filtro))
+    opcoes = [dict(o) for o in listar_opcoes(origem="simulada", tipo_opcao=_TIPOS.get(filtro))]
     if not opcoes:
         raise HTTPException(400, "Não há opções para consultar com o filtro atual. Ajuste o filtro ou adicione posições.")
+    ajustar_ativo_base(opcoes, listar_ativos_wheel(), [a["ticker"] for a in listar_ativos_cadastrados()])
 
     def rodar(t):
         from automacao_b3 import consultar_margem_b3, montar_opcoes_para_b3
         t.informar("Consultando o simulador de margem da B3...")
-        r = consultar_margem_b3(montar_opcoes_para_b3(opcoes), headless=True)
+        r = consultar_margem_b3(montar_opcoes_para_b3(opcoes), headless=True, informar=t.informar)
         if "erro" in r:
             raise RuntimeError(r["erro"])
         return r

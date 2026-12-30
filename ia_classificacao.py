@@ -6,6 +6,7 @@ A IA só preenche o que NÃO dá para obter por scraping:
   - Basileia, inadimplência e índice de eficiência (bancos); índice combinado (seguradoras);
   - consenso de lucro projetado e correção de payout distorcido, quando houver fonte;
   - índice de referência, taxa de administração e patrimônio dos ETFs;
+  - NAV (valor patrimonial da cota) dos ETFs cuja gestora não publica de forma acessível ao app, com data e fonte;
   - taxa real do Tesouro IPCA+ (a API pública do Tesouro foi desativada).
 
 Credencial: a chave salva no app (Configurar chave) ou, se vazia, a do ambiente
@@ -17,7 +18,7 @@ conta do Claude. A ponte não busca na web: só classifica, e mantém os número
 
 import json
 import os
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 import comparacao_dados as cd
 from database import obter_configuracao, salvar_configuracao
@@ -67,6 +68,9 @@ FERRAMENTA = {
             "indice_nome": {"type": "string"},
             "taxa_adm_pct": _NUM,
             "patrimonio_milhoes": _NUM,
+            "nav": _NUM,
+            "nav_data": _TXT,
+            "nav_fonte": _TXT,
             "fontes": {"type": "array", "items": {"type": "string"}},
         })},
         "tesouro_ipca": _objeto({
@@ -97,7 +101,14 @@ Seu trabalho é só o que o scraping não resolve:
    distorcido (lucro não recorrente, prejuízo, política de dividendos conhecida diferente), explicando o motivo; senão null.
 4. FIIs: tipo Tijolo, Papel, Híbrido ou Fundo de fundos, pelo mandato e pela composição da carteira.
 5. ETFs: índice de referência (CDI, IBOV, SP500, BTC ou OUTRO), o nome do índice, taxa de administração (% a.a.)
-   e patrimônio líquido (R$ milhões).
+   e patrimônio líquido (R$ milhões). Para os ETFs com precisa_nav=true: o NAV por cota (valor patrimonial da cota)
+   mais recente publicado, com a data dele (AAAA-MM-DD) em nav_data e o link em nav_fonte. Esforce-se para achar:
+   tente, nesta ordem, (a) a página do ETF no site da gestora (procure "NAV", "valor da cota", "cota patrimonial",
+   "histórico de cotas"); (b) a lâmina, o relatório diário ou a carteira/cesta (PCF) publicados pela gestora ou
+   administradora; (c) sites de dados que mostrem explicitamente "NAV" ou "cota patrimonial" com data
+   (etfsbrasil, maisretorno, trackinsight). Se só achar patrimônio líquido e número de cotas da MESMA data, o NAV é
+   PL ÷ cotas: informe e diga isso em nav_fonte. Nunca use o preço de mercado, o iNAV intradiário nem estimativa;
+   só deixe null depois de tentar as três fontes.
 6. A taxa real atual do Tesouro IPCA+ (sem juros semestrais) de vencimento mais próximo de 2032-2035.
 
 Não invente números: tudo que vier de dados precisa ter fonte; se não encontrar, use null.
@@ -123,11 +134,53 @@ def _cliente():
     return anthropic.Anthropic(api_key=chave, timeout=900) if chave else anthropic.Anthropic(timeout=900)
 
 
-def _resumo_para_ia() -> dict:
-    """Só o necessário para a IA decidir: nada de quantidades, preço médio ou valores da carteira."""
+def _precisa_nav(ticker: str, navs: dict) -> bool:
+    """NAV que a IA deve buscar: sem NAV digitado e sem NAV oficial recente da gestora."""
+    n = navs.get(ticker)
+    if not n:
+        return True
+    if n["manual"]:
+        return False
+    try:
+        recente = date.fromisoformat(n["data"]) >= date.today() - timedelta(days=7)
+    except (TypeError, ValueError):
+        recente = False
+    return n["fonte"].startswith("IA:") or not recente
+
+
+def _atualizar_navs_oficiais(alvo: set | None, callback=None) -> dict:
+    """Antes de perguntar à IA, o próprio app busca o NAV oficial nas gestoras que publicam
+    (nav_gestoras.py). Retorna {"oficiais": n, "falhas": [...]}."""
+    if os.environ.get("CARTEIRA_SEM_REDE"):
+        return {"oficiais": 0, "falhas": []}
+    etfs = [t for t in cd.tickers_etfs_em_carteira() if alvo is None or t in alvo]
+    navs = cd.obter_navs_etf()
+    etfs = [t for t in etfs if not (navs.get(t) or {}).get("manual")]
+    if not etfs:
+        return {"oficiais": 0, "falhas": []}
+    if callback:
+        callback("Buscando o NAV oficial nos sites das gestoras...")
+    import nav_gestoras
+    achados, falhas = nav_gestoras.buscar_navs(etfs, callback)
+    for t, (nav, d, fonte) in achados.items():
+        cd.salvar_navs_automaticos({t: (nav, d)}, fonte)
+    return {"oficiais": len(achados), "falhas": falhas}
+
+
+def etfs_sem_nav(alvo: set | None = None) -> list[str]:
+    """ETFs em carteira (ou do alvo) que continuam sem NAV utilizável."""
+    navs = cd.obter_navs_etf()
+    return [t for t in cd.tickers_etfs_em_carteira()
+            if (alvo is None or t in alvo) and _precisa_nav(t, navs)]
+
+
+def _resumo_para_ia(tickers: set | None = None) -> dict:
+    """Só o necessário para a IA decidir: nada de quantidades, preço médio ou valores da carteira.
+    tickers: só esses ativos (correção individual); None = carteira toda."""
     acoes, _ = cd.carregar_dados("acao")
     fiis, _ = cd.carregar_dados("fii")
     calc = cd.calcular_indicadores_acoes()["linhas"]
+    navs = cd.obter_navs_etf()
 
     def r(v, n=3):
         return round(v, n) if isinstance(v, float) else v
@@ -141,15 +194,16 @@ def _resumo_para_ia() -> dict:
             "lucro_12m_bilhoes": r((acoes.get(t) or {}).get("lucro_12m", 0) / 1e9 if (acoes.get(t) or {}).get("lucro_12m") else None),
             "payout_medio_pct": r(calc.get(t, {}).get("payout") * 100 if calc.get(t, {}).get("payout") is not None else None, 1),
             "roe_pct": r(calc.get(t, {}).get("roe") * 100 if calc.get(t, {}).get("roe") is not None else None, 1),
-        } for t in cd.tickers_acoes_em_carteira()],
+        } for t in cd.tickers_acoes_em_carteira() if tickers is None or t in tickers],
         "fiis": [{
             "ticker": t, "nome": (fiis.get(t) or {}).get("nome"),
             "segmento": (fiis.get(t) or {}).get("segmento_fundamentus"),
             "mandato": (fiis.get(t) or {}).get("mandato"),
             "imoveis_pl_pct": r((fiis.get(t) or {}).get("imoveis_pl") * 100 if (fiis.get(t) or {}).get("imoveis_pl") is not None else None, 1),
             "tipo_automatico": cd.tipo_automatico_fii(fiis.get(t) or {}),
-        } for t in cd.tickers_fiis_em_carteira()],
-        "etfs": [{"ticker": t, "indice_automatico": cd._indice_automatico_etf(t)} for t in cd.tickers_etfs_em_carteira()],
+        } for t in cd.tickers_fiis_em_carteira() if tickers is None or t in tickers],
+        "etfs": [{"ticker": t, "indice_automatico": cd._indice_automatico_etf(t), "precisa_nav": _precisa_nav(t, navs)}
+                 for t in cd.tickers_etfs_em_carteira() if tickers is None or t in tickers],
     }
 
 
@@ -225,20 +279,64 @@ def chamar_com_ferramenta(sistema: str, texto: str, ferramenta: dict, max_buscas
     return resultado, uso, buscas
 
 
-def analisar_carteira(callback=None) -> dict:
+def analisar_carteira(callback=None, tickers: list[str] | None = None) -> dict:
     """
-    Chama o Claude (com busca na web) e salva o resultado. Retorna
-    {"acoes": n, "fiis": n, "etfs": n, "tesouro": {...}|None, "buscas": n, "custo_tokens": {...}}.
+    Chama o Claude (com busca na web) e salva o resultado. tickers: corrige só esses ativos (os outros
+    continuam como estão); None = carteira toda. Retorna
+    {"acoes": n, "fiis": n, "etfs": n, "navs": n, "navs_recusados": [...], "tesouro": {...}|None, "buscas": n, ...}.
     """
+    alvo = {t.upper() for t in tickers} if tickers else None
+    oficiais = _atualizar_navs_oficiais(alvo, callback)
     if usar_ponte():
-        return _analisar_pela_ponte(callback)
+        r = _analisar_pela_ponte(callback, alvo)
+    else:
+        pedido = _resumo_para_ia(alvo)
+        if not any(pedido.values()):
+            raise ErroIA("Nenhum dos ativos escolhidos está em carteira como ação, FII ou ETF.")
+        hoje = datetime.now().strftime("%d/%m/%Y")
+        extra = ("\nCorreção individual: analise só os ativos enviados e NÃO pesquise o Tesouro IPCA+ "
+                 "(tesouro_ipca com taxa_real_pct null)." if alvo else "")
+        resultado, uso, buscas = chamar_com_ferramenta(
+            SISTEMA, f"Hoje é {hoje}.{extra} Ativos da carteira (JSON):\n{json.dumps(pedido, ensure_ascii=False)}",
+            FERRAMENTA, max_buscas=MAX_BUSCAS if not alvo else 8, callback=callback,
+            aviso="Claude pesquisando (busca na web)... pode levar alguns minutos.")
+        r = _salvar(resultado, pedido, uso, buscas, salvar_tesouro=not alvo)
+    r["navs_oficiais"] = oficiais["oficiais"]
+    r["navs_faltando"] = etfs_sem_nav(alvo)
+    return r
 
-    pedido = _resumo_para_ia()
-    hoje = datetime.now().strftime("%d/%m/%Y")
-    resultado, uso, buscas = chamar_com_ferramenta(
-        SISTEMA, f"Hoje é {hoje}. Ativos da carteira (JSON):\n{json.dumps(pedido, ensure_ascii=False)}",
-        FERRAMENTA, callback=callback, aviso="Claude pesquisando (busca na web)... pode levar alguns minutos.")
-    return _salvar(resultado, pedido, uso, buscas)
+
+def _salvar_navs_ia(itens: list, pedido: dict) -> tuple[int, list[str]]:
+    """
+    NAVs trazidos pela IA, só dos ETFs que precisavam. Recusa (e explica) o que não dá para confiar:
+    sem data ou fonte, data no futuro ou com mais de 15 dias, ou NAV a mais de 15% do preço do mesmo dia.
+    """
+    precisam = {e["ticker"] for e in pedido["etfs"] if e["precisa_nav"]}
+    dados, _ = cd.carregar_dados("etf")
+    salvos, recusados = 0, []
+    for e in itens or []:
+        t = e.get("ticker") if isinstance(e, dict) else None
+        if t not in precisam or e.get("nav") is None:
+            continue
+        try:
+            nav, d = float(e["nav"]), date.fromisoformat(str(e.get("nav_data") or "")[:10])
+        except (TypeError, ValueError):
+            recusados.append(f"{t} (sem data válida)")
+            continue
+        fonte = str(e.get("nav_fonte") or "").strip()
+        if nav <= 0 or not fonte:
+            recusados.append(f"{t} (sem fonte)")
+            continue
+        if d > date.today() or d < date.today() - timedelta(days=15):
+            recusados.append(f"{t} (NAV de {d.strftime('%d/%m/%Y')}, fora dos últimos 15 dias)")
+            continue
+        preco = ((dados.get(t) or {}).get("fechamentos") or {}).get(d.isoformat())
+        if preco and abs(preco / nav - 1) > 0.15:
+            recusados.append(f"{t} (NAV {nav:.2f} longe do preço {preco:.2f} do mesmo dia)")
+            continue
+        cd.salvar_navs_automaticos({t: (nav, d.isoformat())}, f"IA: {fonte[:200]}")
+        salvos += 1
+    return salvos, recusados
 
 
 TAREFA_PONTE = f"""Classifique os ativos da carteira de um investidor brasileiro.
@@ -247,17 +345,25 @@ TAREFA_PONTE = f"""Classifique os ativos da carteira de um investidor brasileiro
   e proteína = Commodities; transmissão e geração de energia = Elétricas e saneamento.
 - fiis: tipo pelo mandato e pela composição. Use exatamente um de: {" | ".join(cd.CATEGORIAS_FII)}.
 - etfs: índice de referência. Use exatamente um de: {" | ".join(cd.INDICES_ETF)}; em indice_nome, o nome do índice.
+  Para os ETFs com precisa_nav=true, se você conseguir consultar a web: o NAV por cota (valor patrimonial da cota)
+  mais recente, com a data (AAAA-MM-DD) e o link da fonte. Procure com empenho: página do ETF na gestora ("NAV",
+  "cota patrimonial", "histórico de cotas"), lâmina/relatório diário/cesta da gestora ou administradora, e sites que
+  mostrem "NAV" ou "cota patrimonial" com data; PL ÷ nº de cotas da mesma data também vale (diga em nav_fonte).
+  Nunca use o preço de mercado, o iNAV nem estimativa. Sem consulta à web, deixe nav, nav_data e nav_fonte null
+  (o app já busca sozinho o NAV oficial das gestoras que publicam).
 A classificação automática enviada pode estar errada. Justificativas em uma frase, sem citar números.
 Inclua todos os ativos enviados. Formato:
 {{"acoes": [{{"ticker": "", "categoria": "", "justificativa": ""}}],
  "fiis": [{{"ticker": "", "tipo": "", "justificativa": ""}}],
- "etfs": [{{"ticker": "", "indice": "", "indice_nome": ""}}]}}"""
+ "etfs": [{{"ticker": "", "indice": "", "indice_nome": "", "nav": null, "nav_data": null, "nav_fonte": null}}]}}"""
 
 
-def _analisar_pela_ponte(callback=None) -> dict:
+def _analisar_pela_ponte(callback=None, alvo: set | None = None) -> dict:
     from claude_ponte import perguntar
 
-    pedido = _resumo_para_ia()
+    pedido = _resumo_para_ia(alvo)
+    if not any(pedido.values()):
+        raise ErroIA("Nenhum dos ativos escolhidos está em carteira como ação, FII ou ETF.")
     if callback:
         callback("Pedido enviado: abra a Ponte Claude e clique em Responder.")
     try:
@@ -282,9 +388,11 @@ def _analisar_pela_ponte(callback=None) -> dict:
         cd.salvar_resultado_ia(tipo, novos)
         return len(novos)
 
+    navs, recusados = _salvar_navs_ia(r.get("etfs"), pedido)
     return {"acoes": mesclar("acao", "acoes", "categoria", {c: c for c in cd.CATEGORIAS_ACAO}),
             "fiis": mesclar("fii", "fiis", "tipo", {c: c for c in cd.CATEGORIAS_FII}),
             "etfs": mesclar("etf", "etfs", "indice", cd.INDICES_ETF, "indice_nome"),
+            "navs": navs, "navs_recusados": recusados,
             "tesouro": None, "buscas": 0, "tokens": {"entrada": 0, "saida": 0}, "via_ponte": True}
 
 
@@ -292,7 +400,7 @@ def _pct(v):
     return v / 100 if v is not None else None
 
 
-def _salvar(r: dict, pedido: dict, uso: dict, buscas: int) -> dict:
+def _salvar(r: dict, pedido: dict, uso: dict, buscas: int, salvar_tesouro: bool = True) -> dict:
     validos = {k: {a["ticker"] for a in pedido[k]} for k in ("acoes", "fiis", "etfs")}
     acoes = {}
     for a in r.get("acoes") or []:
@@ -319,10 +427,11 @@ def _salvar(r: dict, pedido: dict, uso: dict, buscas: int) -> dict:
     cd.salvar_resultado_ia("acao", acoes)
     cd.salvar_resultado_ia("fii", fiis)
     cd.salvar_resultado_ia("etf", etfs)
-    tesouro = r.get("tesouro_ipca") or {}
+    navs, recusados = _salvar_navs_ia(r.get("etfs"), pedido)
+    tesouro = (r.get("tesouro_ipca") or {}) if salvar_tesouro else {}
     if tesouro.get("taxa_real_pct") is not None:
         salvar_configuracao("comparacao_tesouro_ia", json.dumps({
             "taxa": tesouro["taxa_real_pct"] / 100, "titulo": tesouro.get("titulo"),
             "data": tesouro.get("data"), "fonte": tesouro.get("fonte")}))
-    return {"acoes": len(acoes), "fiis": len(fiis), "etfs": len(etfs), "tesouro": tesouro or None,
-            "buscas": buscas, "tokens": uso}
+    return {"acoes": len(acoes), "fiis": len(fiis), "etfs": len(etfs), "navs": navs, "navs_recusados": recusados,
+            "tesouro": tesouro or None, "buscas": buscas, "tokens": uso}

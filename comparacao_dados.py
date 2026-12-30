@@ -99,7 +99,7 @@ PRIORIZAR_FII = {
     "Papel": set(_FII_BASE),
     "Fundo de fundos": {"p_vp", "dy_12m", "liquidez"},
 }
-_ETF_BASE = {"vs_cdi", "vs_ibov", "sharpe", "taxa_adm", "vs_indice"}
+_ETF_BASE = {"vs_cdi", "vs_ibov", "sharpe", "taxa_adm", "vs_indice", "premio_nav"}
 PRIORIZAR_ETF = {c: set(_ETF_BASE) for c in CATEGORIAS_ETF}
 
 # Subsetor/setor do Fundamentus -> categoria automática (a IA corrige depois)
@@ -146,6 +146,12 @@ def _criar_tabelas(conn):
         )
     """)
     conn.execute("CREATE TABLE IF NOT EXISTS comparacao_manual (ticker TEXT PRIMARY KEY, lucro_projetado REAL, payout REAL)")
+    # NAV (valor patrimonial da cota) dos ETFs: automático (gestoras) ou digitado; o digitado vale até ser apagado
+    conn.execute("""CREATE TABLE IF NOT EXISTS etf_nav (
+        ticker TEXT PRIMARY KEY, nav REAL NOT NULL, data TEXT NOT NULL, fonte TEXT NOT NULL, manual INTEGER NOT NULL DEFAULT 0)""")
+    # versões anteriores buscavam o preço teórico na B3, que proíbe coleta automatizada
+    if conn.execute("DELETE FROM etf_nav WHERE manual = 0 AND fonte LIKE 'B3%'").rowcount:
+        conn.commit()
 
 
 def _salvar_dados(tipo: str, dados_por_ticker: dict):
@@ -191,6 +197,48 @@ def definir_valor_manual(ticker: str, campo: str, valor: float | None):
     conn.execute("DELETE FROM comparacao_manual WHERE lucro_projetado IS NULL AND payout IS NULL")
     conn.commit()
     conn.close()
+
+
+# ---------- NAV dos ETFs (para o prêmio/desconto) ----------
+
+# O NAV automático vem das gestoras (nav_gestoras.py). A B3 não é consultada: a página de preço
+# teórico da cota proíbe coleta automatizada.
+
+
+def salvar_navs_automaticos(navs: dict, fonte: str):
+    """Grava os NAVs buscados sem apagar os digitados."""
+    conn = conectar()
+    _criar_tabelas(conn)
+    conn.executemany("""
+        INSERT INTO etf_nav (ticker, nav, data, fonte, manual) VALUES (?, ?, ?, ?, 0)
+        ON CONFLICT(ticker) DO UPDATE SET nav = excluded.nav, data = excluded.data, fonte = excluded.fonte
+        WHERE etf_nav.manual = 0
+    """, [(t, nav, d, fonte) for t, (nav, d) in navs.items()])
+    conn.commit()
+    conn.close()
+
+
+def definir_nav_manual(ticker: str, nav: float | None, data_iso: str | None):
+    """NAV digitado (vale sobre o automático). nav None apaga e volta ao automático na próxima atualização."""
+    conn = conectar()
+    _criar_tabelas(conn)
+    if nav is None:
+        conn.execute("DELETE FROM etf_nav WHERE ticker = ?", (ticker,))
+    else:
+        conn.execute("""
+            INSERT INTO etf_nav (ticker, nav, data, fonte, manual) VALUES (?, ?, ?, 'digitado por você', 1)
+            ON CONFLICT(ticker) DO UPDATE SET nav = excluded.nav, data = excluded.data, fonte = excluded.fonte, manual = 1
+        """, (ticker, nav, data_iso))
+    conn.commit()
+    conn.close()
+
+
+def obter_navs_etf() -> dict:
+    conn = conectar()
+    _criar_tabelas(conn)
+    r = {x["ticker"]: dict(x) for x in conn.execute("SELECT * FROM etf_nav").fetchall()}
+    conn.close()
+    return r
 
 
 def _parametros_salvos() -> dict:
@@ -453,8 +501,10 @@ def buscar_historico_yahoo(ticker: str) -> dict:
 
 def buscar_dolar_medio_anual() -> dict:
     import yfinance as yf
-    serie = yf.download("BRL=X", start=f"{date.today().year - 6}-01-01", progress=False,
-                        auto_adjust=True)["Close"].squeeze().dropna()
+    from cotacoes import yahoo_silencioso
+    with yahoo_silencioso():
+        serie = yf.download("BRL=X", start=f"{date.today().year - 6}-01-01", progress=False,
+                            auto_adjust=True)["Close"].squeeze().dropna()
     medias = {str(ano): round(float(v), 4) for ano, v in serie.groupby(serie.index.year).mean().items()}
     salvar_configuracao("comparacao_usd_brl", json.dumps(medias))
     return medias
@@ -552,7 +602,9 @@ def metricas_etfs(simbolos: dict, em_dolar: set, callback=None) -> tuple[dict, l
     if callback:
         callback(f"Yahoo Finance: preços de {len(tickers)} ETF(s) e dos índices...")
     inicio = (date.today() - timedelta(days=560)).isoformat()
-    tabela = yf.download(todos, start=inicio, progress=False, auto_adjust=True, group_by="ticker", threads=True)
+    from cotacoes import yahoo_silencioso
+    with yahoo_silencioso():
+        tabela = yf.download(todos, start=inicio, progress=False, auto_adjust=True, group_by="ticker", threads=True)
 
     def serie(simbolo, coluna="Close"):
         s = tabela[simbolo][coluna].dropna()
@@ -576,6 +628,17 @@ def metricas_etfs(simbolos: dict, em_dolar: set, callback=None) -> tuple[dict, l
         cdi = {}
         falhas.append(("CDI (Banco Central)", str(e)))
 
+    try:
+        if callback:
+            callback("Gestoras: NAV oficial (cota patrimonial) dos ETFs...")
+        import nav_gestoras
+        navs, falhas_nav = nav_gestoras.buscar_navs(tickers, callback)
+        for t, (nav, d, fonte) in navs.items():
+            salvar_navs_automaticos({t: (nav, d)}, fonte)
+        falhas += [(f"NAV de {t}", e) for t, e in falhas_nav]
+    except Exception as e:
+        falhas.append(("NAV dos ETFs (gestoras)", str(e)))
+
     for ticker, simbolo in simbolos.items():
         try:
             precos = serie(simbolo)
@@ -589,6 +652,8 @@ def metricas_etfs(simbolos: dict, em_dolar: set, callback=None) -> tuple[dict, l
             volume = serie(simbolo, "Volume")
             ultimos = (volume * precos).dropna().iloc[-63:]
             m["liquidez"] = float(ultimos.mean()) if len(ultimos) else None
+            # fechamentos dos últimos ~30 pregões: o prêmio/desconto usa o preço do mesmo dia do NAV
+            m["fechamentos"] = {i.date().isoformat(): float(v) for i, v in precos.iloc[-30:].items()}
             resultado[ticker] = m
         except Exception as e:
             falhas.append((ticker, str(e)))
@@ -863,11 +928,23 @@ def _indice_automatico_etf(ticker: str) -> str:
     return INDICES_ETF["OUTRO"]
 
 
+def _premio_nav(d: dict, nav: dict | None) -> dict:
+    """Prêmio/desconto = preço de fechamento ÷ NAV − 1, com preço e NAV da MESMA data."""
+    if not nav:
+        return {"nav": None, "nav_data": None, "nav_fonte": None, "preco_nav": None, "premio_nav": None}
+    preco = (d.get("fechamentos") or {}).get(nav["data"])
+    if preco is None and d.get("data") == nav["data"]:
+        preco = d.get("preco")
+    return {"nav": nav["nav"], "nav_data": nav["data"], "nav_fonte": nav["fonte"], "preco_nav": preco,
+            "premio_nav": preco / nav["nav"] - 1 if preco and nav["nav"] else None}
+
+
 def calcular_indicadores_etfs(tickers=None, fonte=None) -> dict:
     dados, ultima = fonte or carregar_dados("etf")
     ia, ultima_ia = carregar_dados("ia_etf")
     com_ia = usar_correcoes_ia()
     chave_por_nome = {v: k for k, v in INDICES_ETF.items()}
+    navs = obter_navs_etf()
     linhas = {}
     for ticker in (tickers_etfs_em_carteira() if tickers is None else tickers):
         d = dados.get(ticker) or {}
@@ -893,6 +970,12 @@ def calcular_indicadores_etfs(tickers=None, fonte=None) -> dict:
                 if r_ia.get(chave) is not None:
                     linha[chave] = r_ia[chave]
                     linha["ia"].add(chave)
+        linha.update(_premio_nav(d, navs.get(ticker)))
+        if (navs.get(ticker) or {}).get("manual"):
+            linha["manual"].add("nav")
+        if linha.get("nav") and linha.get("premio_nav") is None:
+            linha["avisos"].append(f"Sem preço de fechamento em {linha['nav_data'][8:10]}/{linha['nav_data'][5:7]} "
+                                   "(data do NAV): atualize os dados ou digite um NAV mais recente.")
         if d.get("moeda") == "USD":
             linha["avisos"].append("ETF do exterior: retornos em US$, comparados com índices em reais.")
         linhas[ticker] = linha

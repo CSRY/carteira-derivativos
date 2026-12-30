@@ -13,9 +13,9 @@ import { moeda, numero, pct } from '../formatacao'
 
 type Linha = {
   ticker: string; classe: string; classe_exibicao: string; quantidade_total: number; preco_medio: number
-  preco_mercado: number | null; recomendacao: string; quantidade_sugerida: number | null; status_periodo_fii: string
+  preco_mercado: number | null; recomendacao: string; quantidade_sugerida: number | null; p_vp: number | null; p_vp_data: string | null; status_periodo_fii: string
   valor_investido: number; valor_atual: number; percentual_patrimonio: number; percentual_classe: number
-  percentual_recomendado: number; aporte_necessario: number | null; cor: string | null; segmento_fii: string | null
+  percentual_recomendado: number; aporte_necessario: number | null; margem_percentual: number | null; margem_valor: number | null; margem_opcoes: boolean; cor: string | null; segmento_fii: string | null
 }
 type Resumo = {
   linhas: Linha[]; total_geral: number; totais_por_classe_exibicao: Record<string, number>; margem: number
@@ -53,6 +53,7 @@ export default function Dashboard() {
     quantidade_total: soma(linhasTabela, 'quantidade_total'), valor_investido: soma(linhasTabela, 'valor_investido'),
     valor_atual: soma(linhasTabela, 'valor_atual'), percentual_patrimonio: soma(linhasTabela, 'percentual_patrimonio'),
     percentual_classe: soma(linhasTabela, 'percentual_classe'), percentual_recomendado: soma(linhasTabela, 'percentual_recomendado'),
+    margem_valor: soma(linhasTabela, 'margem_valor'),
   } as any] : undefined
 
   if (q.error) return <ErroCarregar erro={q.error} />
@@ -100,6 +101,13 @@ export default function Dashboard() {
     >
       <Grade min={185}>
         <CartaoValor rotulo="Patrimônio total" valor={moeda(r.total_geral)} destaque />
+        {(() => {
+          const comMargem = r.linhas.filter((l) => l.margem_valor != null)
+          const total = comMargem.reduce((s, l) => s + (l.margem_valor ?? 0), 0)
+          const marcados = comMargem.filter((l) => l.margem_opcoes).reduce((s, l) => s + (l.margem_valor ?? 0), 0)
+          return <CartaoValor rotulo="Margem estimada (B3)" valor={comMargem.length ? moeda(total) : '—'}
+            detalhe={comMargem.length ? `${pct(r.total_geral ? (total / r.total_geral) * 100 : 0, 1)} do patrimônio · nos marcados p/ opções ${moeda(marcados)}` : 'Calcule em Meus Ativos › Calcular margem (B3)'} />
+        })()}
         {classes.map((c) => (
           <CartaoValor key={c} rotulo={c} valor={moeda(r.totais_por_classe_exibicao[c])}
             detalhe={r.total_geral ? pct((r.totais_por_classe_exibicao[c] / r.total_geral) * 100, 1) + ' do patrimônio' : undefined}
@@ -161,11 +169,18 @@ export default function Dashboard() {
             col.numero('preco_medio', 'Preço médio'),
             col.numero('preco_mercado', 'Preço atual'),
             col.texto('recomendacao', 'Recomendação', { cellStyle: celula((p) => corCelula(p.data?.corRec), 'left') }),
-            col.inteiro('quantidade_sugerida', 'Qtd. sugerida'),
+            ehFii
+              ? col.numero('p_vp', 'P/VP', 2, { headerTooltip: 'P/VP dos FIIs (atualizado em Comparação › FIIs)',
+                tooltipValueGetter: (p: any) => (p.data?.p_vp_data ? `Atualizado em ${p.data.p_vp_data.split('-').reverse().join('/')}` : undefined) })
+              : col.inteiro('quantidade_sugerida', 'Qtd. sugerida'),
             col.texto('status_periodo_fii', 'Sazonalidade / fundamentos', { tooltipField: 'status_periodo_fii' as any, maxWidth: 260 }),
             col.inteiro('quantidade_total', 'Qtd. total'),
             col.moeda('valor_investido', 'Valor investido'),
             col.moeda('valor_atual', 'Valor atual'),
+            col.moeda('margem_valor', 'Margem (R$)', {
+              headerTooltip: 'Quanto o ativo conta como margem: valor atual × percentual aceito como garantia pela B3 (Meus Ativos › Calcular margem). FIIs: estimativa fixa de 75%.',
+              tooltipValueGetter: (p: any) => (p.node?.rowPinned || p.data?.margem_percentual == null ? undefined : `${numero(p.data.margem_percentual * 100, 1)}% do valor conta como margem`),
+            }),
             col.pct('percentual_patrimonio', '% patrimônio'),
             col.pct('percentual_classe', '% da classe'),
             col.pct('percentual_recomendado', '% recomendada', 2, { headerTooltip: 'Dois cliques para editar', cellRenderer: (p: any) => p.node.rowPinned ? pct(p.value) : <span>{pct(p.value)} <IconPencil size={11} style={{ opacity: 0.5 }} /></span> }),

@@ -1,5 +1,6 @@
 """Controle Wheel: PUTs/CALLs vendidas por semana, exercícios (com preço por ciclo) e resumo por ativo."""
 
+import re
 from datetime import date
 
 from fastapi import APIRouter, HTTPException
@@ -10,8 +11,8 @@ from database import (
     remover_operacao_wheel, exercer_operacao_wheel, desfazer_exercicio_wheel, calcular_resumo_wheel_por_ativo,
     calcular_ciclos_wheel, metricas_operacao_wheel, calcular_retorno_wheel_por_ativo, listar_ativos_cadastrados,
     cadastrar_ativo, calcular_posicao_ativo, listar_vencimentos_planejamento, listar_ativos_wheel,
-    adicionar_ativo_wheel, remover_ativo_wheel, obter_saldo_corretora, mover_operacoes_wheel, listar_classes,
-    conectar,
+    adicionar_ativo_wheel, remover_ativo_wheel, trocar_ativo_operacao_wheel, obter_saldo_corretora, mover_operacoes_wheel, listar_classes,
+    conectar, listar_recompras_pendentes, remover_recompra_pendente,
 )
 from wheel_importacao import sexta_feira_da_semana
 from formatacao import moeda_br
@@ -141,6 +142,17 @@ def editar(op_id: int, e: Edicao):
     if not obter_operacao_wheel(op_id):
         nao_encontrado("Operação")
     v = e.valor
+    if e.campo == "ativo":
+        novo = str(v or "").strip().upper()
+        if not re.fullmatch(r"[A-Z0-9]{4,12}", novo):
+            raise HTTPException(400, "Informe o ticker do ativo (ex: BBAS3).")
+        if novo.startswith("BOVA"):
+            raise HTTPException(400, "Opções de BOVA são usadas em outras estratégias (aba Derivativos).")
+        try:
+            trocar_ativo_operacao_wheel(op_id, novo)
+        except ValueError as erro:
+            raise HTTPException(400, str(erro))
+        return {"ok": True}
     try:
         if e.campo == "ticker_opcao":
             novo = (str(v or "")).strip().upper() or None
@@ -268,6 +280,18 @@ def incluir_ativo(a: Ativo):
 def tirar_ativo(ticker: str):
     remover_ativo_wheel(ticker)
     return {"ativos": listar_ativos_wheel()}
+
+
+@rotas.get("/recompras-pendentes")
+def recompras_pendentes():
+    """Recompras importadas sem nova venda: o custo sai da próxima venda do mesmo ativo/tipo."""
+    return listar_recompras_pendentes()
+
+
+@rotas.delete("/recompras-pendentes/{recompra_id}")
+def descartar_recompra(recompra_id: int):
+    remover_recompra_pendente(recompra_id)
+    return {"ok": True}
 
 
 @rotas.get("/exportar")

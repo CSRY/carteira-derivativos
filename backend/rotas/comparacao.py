@@ -23,7 +23,9 @@ _EXPLICACOES = {
             "dos últimos 12 meses ÷ (Tesouro IPCA+ + prêmio). P/L, Graham e EV/EBITDA não se aplicam a FIIs."),
     "etf": ("Retornos pelos preços ajustados (Yahoo Finance); CDI do Banco Central. '12m − índice' compara com o índice "
             "do próprio ETF (S&P 500 e Bitcoin convertidos para reais). Sharpe = (retorno 12m − CDI) ÷ volatilidade. "
-            "Taxa de administração e patrimônio vêm da IA."),
+            "Taxa de administração e patrimônio vêm da IA. Prêmio/desconto = preço ÷ NAV − 1 (mesma data); NAV automático "
+            "do site das gestoras que publicam (Investo, Nu Asset, Hashdex); para os outros, dois cliques em NAV ✎ "
+            "para digitar o do site da gestora."),
 }
 _COLUNAS = {
     "acao": [("categoria", "Categoria", 0), ("setor", "Setor (Fundamentus)", 0)],
@@ -172,19 +174,36 @@ def ia_info():
             "etfs": len(cd.tickers_etfs_em_carteira()), "rodando": bool(tarefas.em_andamento("comparacao_ia"))}
 
 
+class AtivosIa(BaseModel):
+    tickers: list[str] | None = None
+
+
 @rotas.post("/ia")
-def analisar_ia():
-    """Revisão da carteira pelo Claude (API: cobrada na conta do usuário; ou pela Ponte Claude)."""
+def analisar_ia(a: AtivosIa | None = None):
+    """Revisão pelo Claude (API: cobrada na conta do usuário; ou pela Ponte Claude). tickers: só esses ativos."""
+    tickers = [t.strip().upper() for t in (a.tickers if a and a.tickers else []) if t.strip()] or None
+
     def rodar(t):
         import ia_classificacao as ia
-        r = ia.analisar_carteira(t.informar)
+        r = ia.analisar_carteira(t.informar, tickers)
         salvar_configuracao("comparacao_usar_ia", "1")
         tesouro = r.get("tesouro") or {}
-        msg = f"Revisados: {r['acoes']} ações, {r['fiis']} FIIs e {r['etfs']} ETFs."
+        msg = (f"{', '.join(tickers)} revisado(s) pela IA." if tickers
+               else f"Revisados: {r['acoes']} ações, {r['fiis']} FIIs e {r['etfs']} ETFs.")
+        if r.get("navs_oficiais"):
+            msg += f" NAV oficial de {r['navs_oficiais']} ETF(s) baixado do site da gestora."
+        if r.get("navs"):
+            msg += f" NAV de {r['navs']} ETF(s) obtido pela IA."
+        if r.get("navs_recusados"):
+            msg += f" NAV recusado: {'; '.join(r['navs_recusados'])}."
+        if r.get("navs_faltando"):
+            msg += (f" Ainda sem NAV: {', '.join(r['navs_faltando'])} — a gestora bloqueia acesso automático"
+                    + (" e a Ponte não pesquisa na web" if r.get("via_ponte") else " e a IA não achou fonte com data")
+                    + "; digite o NAV do site da gestora no ✎ da coluna NAV.")
         if tesouro.get("taxa_real_pct") is not None:
             msg += f" Tesouro: {tesouro.get('titulo')} a IPCA + {numero_br(tesouro['taxa_real_pct'], 2)}% ({tesouro.get('data')})."
         if r.get("via_ponte"):
-            msg += " Feito pela Ponte Claude, sem busca na web."
+            msg += " Classificação feita pela Ponte Claude."
         else:
             msg += f" Buscas na web: {r['buscas']} · tokens: {r['tokens']['entrada']} entrada / {r['tokens']['saida']} saída."
         return {"mensagem": msg + " Valores da IA aparecem com 🤖; o que você digitar (✎) continua valendo sobre a IA."}

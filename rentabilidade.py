@@ -106,8 +106,10 @@ def _baixar_bcb(indice: str, inicio: date) -> int:
 
 def _baixar_yahoo(yahoo_tickers: list[str], inicio: date):
     import yfinance as yf
-    dados = yf.download(tickers=yahoo_tickers, start=inicio.isoformat(), progress=False,
-                        group_by="ticker", auto_adjust=False, threads=True)
+    from cotacoes import yahoo_silencioso
+    with yahoo_silencioso():
+        dados = yf.download(tickers=yahoo_tickers, start=inicio.isoformat(), progress=False,
+                            group_by="ticker", auto_adjust=False, threads=True)
     series = {}
     for t in yahoo_tickers:
         try:

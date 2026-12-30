@@ -1,5 +1,5 @@
 """
-Carteira & Derivativos — nova interface (front em React/TypeScript, back em Python/FastAPI).
+Nexus — carteira e derivativos (front em React/TypeScript, back em Python/FastAPI).
 
     python app_web.py            abre o app numa janela própria (WebView2, o motor do Edge)
     python app_web.py --navegador abre no navegador padrão
@@ -71,6 +71,7 @@ def _subir_servidor(porta: int):
 
 
 ICONE = PASTA / "recursos" / "diamante.ico"
+TITULO = "Nexus"
 
 
 def _identidade_windows():
@@ -127,9 +128,57 @@ def _ja_aberto(titulo: str) -> bool:
         return False
 
 
+def _saida_sem_console():
+    """Aberto pelo atalho (pythonw), não há console: sys.stdout/stderr são None e o uvicorn
+    quebra ao iniciar (sys.stdout.isatty()). Manda a saída para logs/saida.log."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        (PASTA / "logs").mkdir(exist_ok=True)
+        arquivo = open(PASTA / "logs" / "saida.log", "a", encoding="utf-8", buffering=1)
+    except OSError:
+        arquivo = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = arquivo
+    if sys.stderr is None:
+        sys.stderr = arquivo
+
+
+def _avisar_falha(erro: BaseException):
+    """Sem console, um erro na abertura sumiria calado: registra no log e mostra uma janela."""
+    import traceback
+    detalhe = "".join(traceback.format_exception(erro))
+    try:
+        from registro import log
+        log.error("Falha ao abrir o app:\n%s", detalhe)
+    except Exception:
+        pass
+    print(detalhe, file=sys.stderr)
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, f"Não foi possível abrir o app:\n\n{erro}\n\n"
+                                             "Detalhes em logs\\app.log.", "Nexus", 0x10)
+        except Exception:
+            pass
+
+
 def main():
+    _saida_sem_console()
+    try:
+        _abrir()
+    except SystemExit as e:
+        if e.code not in (None, 0):
+            _avisar_falha(e)
+            raise
+    except Exception as e:
+        _avisar_falha(e)
+        raise
+
+
+def _abrir():
     os.chdir(PASTA)
-    if "--navegador" not in sys.argv and _ja_aberto("Carteira & Derivativos"):
+    if "--navegador" not in sys.argv and _ja_aberto(TITULO):
         return
     _identidade_windows()
     sys.path.insert(0, str(PASTA))
@@ -154,7 +203,7 @@ def main():
             largura, altura = (int(v) for v in (obter_configuracao("web_janela") or "1440x900").split("x"))
         except ValueError:
             largura, altura = 1440, 900
-        janela = webview.create_window("Carteira & Derivativos", url, width=largura, height=altura,
+        janela = webview.create_window(TITULO, url, width=largura, height=altura,
                                        min_size=(1050, 680), background_color="#0B0B0D", text_select=True)
 
         def ao_fechar():
@@ -164,7 +213,7 @@ def main():
                 pass
 
         janela.events.closing += ao_fechar
-        janela.events.shown += lambda: _aplicar_icone("Carteira & Derivativos")
+        janela.events.shown += lambda: _aplicar_icone(TITULO)
         webview.settings["ALLOW_DOWNLOADS"] = True  # exportações em CSV/Excel
         webview.start(private_mode=False, storage_path=str(PASTA / ".webview"))
     servidor.should_exit = True

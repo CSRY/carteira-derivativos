@@ -9,18 +9,21 @@ import { DateInput } from '@mantine/dates'
 import { modals } from '@mantine/modals'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  IconSearch, IconPlus, IconTrash, IconHistory, IconExternalLink, IconDeviceFloppy, IconRefresh,
+  IconSearch, IconPlus, IconTrash, IconHistory, IconExternalLink, IconDeviceFloppy, IconRefresh, IconSparkles, IconShieldCheck,
 } from '@tabler/icons-react'
 import { api, useAcao, useTarefa, avisarErro, avisarFimTarefa, type Tarefa } from '../api'
 import { Pagina, Secao, CartaoValor, Grade, Carregando, ErroCarregar, Nota } from '../componentes/Layout'
 import { Tabela, col, celula } from '../componentes/Tabela'
-import { moeda, numero, dataHora, hojeIso } from '../formatacao'
+import { moeda, numero, pct, data, dataHora, hojeIso } from '../formatacao'
 
 type Lista = { ativos: { ticker: string; classe: string }[]; segmentos_fii: string[]; classes_acao: string[] }
 type Lote = { id: number; ticker: string; operacao: 'Compra' | 'Venda'; data_compra: string; preco: number; quantidade: number }
 type Detalhe = {
   ticker: string; classe: string; posicao: { quantidade_total: number; preco_medio: number; valor_investido: number }
-  lotes: Lote[]; margem_opcoes: boolean; exterior: boolean; lista_margem: string; resumo: string; statusinvest: string
+  lotes: Lote[]; vendas_inconsistentes: { id: number; data: string; quantidade: number; disponivel: number }[]
+  margem_opcoes: boolean; exterior: boolean; lista_margem: string; resumo: string; statusinvest: string
+  resumo_ia: { texto: string; data_atualizacao: string } | null
+  margem_garantia: { aceito: boolean; percentual: number | null; valor_margem: number | null; estimativa_fixa?: boolean; data_consulta: string | null; data_preco: string | null; preco_referencia: number | null } | null
   fii?: { segmento: string | null; periodos: Record<string, number | null> }
   acao?: { classe_acao: string | null; indicadores: Record<string, any> | null; nomes: Record<string, string> }
   renda_fixa?: { valor_atual: number | null; data_atualizacao: string | null }
@@ -45,6 +48,26 @@ export default function MeusAtivos() {
   const [historico, setHistorico] = useState(false)
   const qc = useQueryClient()
   const lote = useTarefa((t: Tarefa) => { avisarFimTarefa(t); qc.invalidateQueries({ queryKey: ['ativo'] }) })
+  const resumos = useTarefa((t: Tarefa) => { avisarFimTarefa(t); qc.invalidateQueries({ queryKey: ['ativo'] }) })
+  const margem = useTarefa((t: Tarefa) => { avisarFimTarefa(t); qc.invalidateQueries({ queryKey: ['ativo'] }); qc.invalidateQueries({ queryKey: ['dashboard'] }) })
+
+  function calcularMargem() {
+    modals.openConfirmModal({
+      title: 'Margem dos ativos (Simulador B3)',
+      children: <Text size="sm">Abrir o simulador da B3 em segundo plano e calcular, na aba Garantias, quanto cada ativo da carteira vale como margem? Cada ativo é calculado sozinho, com 1 unidade, e o valor da garantia é dividido pela cotação do ativo (ex.: 1 POMO4 = R$ 2,31 ÷ R$ 3,09 = 74,8%). Leva cerca de 7 segundos por ativo.</Text>,
+      labels: { confirm: 'Calcular', cancel: 'Cancelar' },
+      onConfirm: async () => { try { margem.acompanhar(await api.post<Tarefa>('/meus-ativos/margem-garantias')) } catch (e) { avisarErro(e) } },
+    })
+  }
+
+  function gerarResumos() {
+    modals.openConfirmModal({
+      title: 'Resumos da IA de toda a carteira',
+      children: <Text size="sm">Pedir à IA (Ponte Claude) um resumo de cada ativo que você tem em carteira? Os resumos atuais são substituídos. A cada pedido, abra a Ponte Claude e clique em Responder.</Text>,
+      labels: { confirm: 'Gerar resumos', cancel: 'Cancelar' },
+      onConfirm: async () => { try { resumos.acompanhar(await api.post<Tarefa>('/meus-ativos/resumos-ia')) } catch (e) { avisarErro(e) } },
+    })
+  }
 
   const grupos = useMemo(() => {
     const g: Record<string, string[]> = {}
@@ -77,6 +100,10 @@ export default function MeusAtivos() {
     <Pagina titulo="Meus Ativos" subtitulo="Compras e vendas de cada ativo, posição atual e dados específicos de cada classe."
       acoes={<>
         {lote.rodando && <Badge variant="light" size="lg">{lote.tarefa?.progresso}</Badge>}
+        {resumos.rodando && <Badge variant="light" size="lg" color="violet">{resumos.tarefa?.progresso || 'Enviando pedido...'}</Badge>}
+        {margem.rodando && <Badge variant="light" size="lg" color="teal">{margem.tarefa?.progresso || 'Abrindo o simulador...'}</Badge>}
+        <Button variant="default" leftSection={<IconShieldCheck size={16} />} loading={margem.rodando} onClick={calcularMargem}>Calcular margem (B3)</Button>
+        <Button variant="default" leftSection={<IconSparkles size={16} />} loading={resumos.rodando} onClick={gerarResumos}>Atualizar resumos da carteira</Button>
         <Button variant="default" leftSection={<IconHistory size={16} />} onClick={() => setHistorico(true)}>Histórico de aportes</Button>
         <Menu position="bottom-end">
           <Menu.Target><Button variant="default" leftSection={<IconRefresh size={16} />} loading={lote.rodando}>Buscas em lote</Button></Menu.Target>
@@ -121,6 +148,8 @@ function DetalheAtivo({ ticker, lista }: { ticker: string; lista: Lista }) {
   const [qtd, setQtd] = useState<string | number>('')
   const [selecionado, setSelecionado] = useState<Lote | null>(null)
   const recarregar = ['ativo', 'dashboard', 'visao-geral']
+  const qc = useQueryClient()
+  const margemUm = useTarefa((t: Tarefa) => { avisarFimTarefa(t); qc.invalidateQueries({ queryKey: ['ativo'] }); qc.invalidateQueries({ queryKey: ['dashboard'] }) })
 
   if (q.error) return <ErroCarregar erro={q.error} />
   const d = q.data
@@ -160,9 +189,32 @@ function DetalheAtivo({ ticker, lista }: { ticker: string; lista: Lista }) {
           <Switch checked={d.margem_opcoes} disabled={d.exterior} size="md" mt={4}
             onChange={(e) => executar(() => api.put(`/meus-ativos/${ticker}/margem-opcoes`, { valor: e.currentTarget.checked }), { recarregar })} />
         } detalhe={d.lista_margem || undefined} />
+        {d.classe !== 'Renda Fixa' && !d.exterior && (
+          <CartaoValor rotulo="Margem (B3)"
+            valor={!d.margem_garantia ? '—' : !d.margem_garantia.aceito ? 'Não aceito' : d.margem_garantia.valor_margem != null ? moeda(d.margem_garantia.valor_margem) : '—'}
+            detalhe={<Group gap={6} wrap="nowrap">
+              <Text size="xs" c="dimmed">{!d.margem_garantia ? 'ainda não calculada' : d.margem_garantia.estimativa_fixa
+                ? `estimativa fixa de ${pct(d.margem_garantia.percentual! * 100, 0)} do valor (FII não entra no simulador)`
+                : d.margem_garantia.aceito && d.margem_garantia.percentual != null
+                ? `${pct(d.margem_garantia.percentual * 100, 1)} do valor · ${data((d.margem_garantia.data_consulta ?? '').slice(0, 10))}` : `a B3 não aceita como garantia`}</Text>
+              {!d.margem_garantia?.estimativa_fixa && <Button size="compact-xs" variant="subtle" loading={margemUm.rodando}
+                onClick={async () => { try { margemUm.acompanhar(await api.post<Tarefa>(`/meus-ativos/${ticker}/margem-garantia`)) } catch (e) { avisarErro(e) } }}>
+                {d.margem_garantia ? 'Atualizar' : 'Calcular'}</Button>}
+            </Group>} />
+        )}
       </Grade>
 
-      <Secao titulo="Lotes de compra e venda" descricao="Dê dois cliques no preço ou na quantidade para editar. Para Renda Fixa, cada aporte vira um lote de compra (preço = valor aportado, quantidade = 1, por exemplo).">
+      <SecaoResumoIA d={d} />
+
+      {d.vendas_inconsistentes.map((v) => (
+        <Nota key={v.id} cor="orange" titulo="Confira a data desta venda">
+          A venda de {numero(v.quantidade, 0)} cotas em {data(v.data)} tem mais cotas do que você tinha nessa data
+          ({numero(v.disponivel, 0)}). Provavelmente a data foi digitada errada: dê dois cliques na data do lote para corrigir.
+          Enquanto isso, a quantidade total está certa, mas o preço médio, a Rentabilidade e os proventos recebidos podem ficar distorcidos.
+        </Nota>
+      ))}
+
+      <Secao titulo="Lotes de compra e venda" descricao="Dê dois cliques na data, no preço ou na quantidade para editar. Para Renda Fixa, cada aporte vira um lote de compra (preço = valor aportado, quantidade = 1, por exemplo).">
         <Group align="flex-end" mb="md" wrap="wrap">
           <SegmentedControl data={['Compra', 'Venda']} value={operacao} onChange={(v) => setOperacao(v as any)} color={operacao === 'Compra' ? 'green' : 'red'} />
           <DateInput label="Data" value={dataLote} onChange={(v) => setDataLote(v as any)} valueFormat="DD/MM/YYYY" w={140} />
@@ -176,7 +228,7 @@ function DetalheAtivo({ ticker, lista }: { ticker: string; lista: Lista }) {
           aoSelecionar={(ls) => setSelecionado(ls[0] ?? null)}
           aoEditar={(l, campo, valor) => executar(() => api.put(`/meus-ativos/lotes/${l.id}`, { [campo]: valor }), { recarregar })}
           colunas={[
-            col.data('data_compra', 'Data'),
+            col.data('data_compra', 'Data (editável)', { editable: true, cellEditor: 'agDateStringCellEditor' }),
             col.centro('operacao', 'Operação', { cellStyle: celula((p) => p.value === 'Compra' ? 'var(--cor-positivo)' : 'var(--cor-negativo)', 'center') }),
             col.numero('preco', 'Preço (editável)', 4, { editable: true, valueParser: (p: any) => p.newValue }),
             col.inteiro('quantidade', 'Quantidade (editável)', { editable: true, valueParser: (p: any) => p.newValue }),
@@ -273,6 +325,25 @@ function SecaoRendaFixa({ d }: { d: Detalhe }) {
   )
 }
 
+function SecaoResumoIA({ d }: { d: Detalhe }) {
+  const qc = useQueryClient()
+  const tarefa = useTarefa((t: Tarefa) => { avisarFimTarefa(t); qc.invalidateQueries({ queryKey: ['ativo'] }) })
+  async function atualizar() {
+    try { tarefa.acompanhar(await api.post<Tarefa>(`/meus-ativos/${d.ticker}/resumo-ia`)) } catch (e) { avisarErro(e) }
+  }
+  const r = d.resumo_ia
+  return (
+    <Secao titulo={<Group gap={8}><IconSparkles size={18} />Sobre o ativo</Group>}
+      descricao={r ? `Resumo escrito pela IA (Ponte Claude) em ${dataHora(r.data_atualizacao)}. Sem busca na web: confira fatos recentes.` : undefined}
+      acoes={<Button variant="default" size="xs" leftSection={<IconRefresh size={14} />} loading={tarefa.rodando} onClick={atualizar}>
+        {r ? 'Atualizar resumo' : 'Gerar resumo'}</Button>}>
+      {tarefa.rodando && <Text size="sm" c="dimmed" mb="xs">{tarefa.tarefa?.progresso || 'Enviando pedido...'}</Text>}
+      {r ? <Text size="sm" style={{ whiteSpace: 'pre-line' }}>{r.texto}</Text>
+        : !tarefa.rodando && <Text size="sm" c="dimmed">Ainda sem resumo. Clique em “Gerar resumo” para a IA explicar o que a empresa faz, ou o que o fundo/ETF tem na carteira.</Text>}
+    </Secao>
+  )
+}
+
 function SecaoResumo({ d }: { d: Detalhe }) {
   const { executar } = useAcao()
   const [texto, setTexto] = useState(d.resumo)
@@ -288,20 +359,22 @@ function SecaoResumo({ d }: { d: Detalhe }) {
 function Historico({ aberto, aoFechar }: { aberto: boolean; aoFechar: () => void }) {
   const q = useQuery({ queryKey: ['historico-aportes', aberto], queryFn: () => api.get<any[]>('/meus-ativos/historico'), enabled: aberto })
   const [selecionados, setSelecionados] = useState<any[]>([])
-  const total = selecionados.reduce((s, l) => s + l.preco * l.quantidade, 0)
+  // Vendas entram negativas: o total é o aporte líquido (compras − vendas)
+  const total = selecionados.reduce((s, l) => s + (l.operacao === 'Venda' ? -1 : 1) * l.preco * l.quantidade, 0)
   return (
     <Modal opened={aberto} onClose={aoFechar} title={<Text fw={700}>Histórico de aportes — todos os ativos</Text>} size="xl" centered>
-      <Text size="sm" c="dimmed" mb="sm">Do mais recente para o mais antigo. Selecione linhas (Ctrl/Shift + clique) para somar.</Text>
+      <Text size="sm" c="dimmed" mb="sm">Do mais recente para o mais antigo. Selecione linhas (Ctrl/Shift + clique) para somar; vendas são descontadas.</Text>
       <Tabela<any> linhas={q.data} carregando={q.isLoading} altura={460} selecao="varias" aoSelecionar={setSelecionados}
         colunas={[
           col.data('data_compra', 'Data'), col.centro('ticker', 'Ticker'), col.texto('classe_nome', 'Classe'),
           col.centro('operacao', 'Operação', { cellStyle: celula((p) => p.value === 'Compra' ? 'var(--cor-positivo)' : 'var(--cor-negativo)', 'center') }),
           col.numero('preco', 'Preço', 4), col.inteiro('quantidade', 'Quantidade'),
-          { headerName: 'Valor total', valueGetter: (p: any) => p.data.preco * p.data.quantidade, valueFormatter: (p: any) => moeda(p.value), cellStyle: { textAlign: 'right' }, headerClass: 'ag-right-aligned-header' },
+          { headerName: 'Valor total', valueGetter: (p: any) => (p.data.operacao === 'Venda' ? -1 : 1) * p.data.preco * p.data.quantidade, valueFormatter: (p: any) => moeda(p.value),
+            cellStyle: celula((p) => p.value < 0 ? 'var(--cor-negativo)' : undefined, 'right'), headerClass: 'ag-right-aligned-header' },
         ]} />
       <Group justify="space-between" mt="md">
         <Text size="sm" c="dimmed">{selecionados.length} linha(s) selecionada(s)</Text>
-        <Text fw={700} size="lg" c="var(--cor-positivo)">Total selecionado: {moeda(total)}</Text>
+        <Text fw={700} size="lg" c={total < 0 ? 'var(--cor-negativo)' : 'var(--cor-positivo)'}>Total líquido selecionado: {moeda(total)}</Text>
       </Group>
     </Modal>
   )

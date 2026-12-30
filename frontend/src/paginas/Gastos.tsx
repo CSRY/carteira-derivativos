@@ -18,9 +18,9 @@ import { moeda, numero, pct, data, hojeIso, MESES } from '../formatacao'
 
 type Gasto = {
   id: number; descricao: string; categoria: string | null; valor: number; data_vencimento: string; pago: number | boolean; observacoes: string | null
-  situacao: 'pago' | 'vencido' | 'hoje' | 'a_pagar'; investimento: boolean; ativo_aporte: string | null; quantidade_aporte: number | null
-  preco_aporte: number | null; grupo_compra_aporte: string | null; grupo_recorrencia: string | null
+  situacao: 'pago' | 'vencido' | 'hoje' | 'a_pagar'; investimento: boolean; itens: ItemAporte[]; grupo_recorrencia: string | null
 }
+type ItemAporte = { ticker: string; quantidade: number | null; preco: number | null; grupo?: string | null }
 type Plano = { plano: string; ativos: string[]; cotas: Record<string, number>; aportes_pagos: number; aportes_total: number; aportado: number; valor_atual: number; variacao: number; variacao_pct: number; previsto: number; sem_compra: number }
 type Dados = {
   gastos: Gasto[]
@@ -46,6 +46,7 @@ export default function Gastos() {
   const [editando, setEditando] = useState<number | null>(null)
   const [sel, setSel] = useState<Gasto | null>(null)
   const [aporte, setAporte] = useState<Gasto | null>(null)
+  const [planoAtivos, setPlanoAtivos] = useState<Plano | null>(null)
 
   function mudarMes(delta: number) {
     const t = ano * 12 + (mes - 1) + delta
@@ -95,8 +96,12 @@ export default function Gastos() {
       const ls = await api.get<any[]>(`/gastos/exportar/lista?ano=${ano}${anoTodo ? '' : `&mes=${mes}`}`)
       if (!ls.length) return avisarErro('Não há gastos para exportar.')
       baixarCsv(anoTodo ? `gastos_${ano}` : `gastos_${ano}-${String(mes).padStart(2, '0')}`,
-        ['Vencimento', 'Descrição', 'Categoria', 'Valor', 'Pago', 'Ativo do aporte', 'Qtd. cotas', 'Preço por cota'],
-        ls.map((g) => [data(g.data_vencimento), g.descricao, g.categoria ?? '', g.valor, g.pago ? 'Sim' : 'Não', g.ativo_aporte ?? '', g.quantidade_aporte, g.preco_aporte]))
+        ['Vencimento', 'Descrição', 'Categoria', 'Valor', 'Pago', 'Ativo(s) do aporte', 'Qtd. cotas', 'Preço por cota'],
+        ls.map((g) => {
+          const it = (g.itens ?? []) as ItemAporte[]
+          return [data(g.data_vencimento), g.descricao, g.categoria ?? '', g.valor, g.pago ? 'Sim' : 'Não', it.map((i) => i.ticker).join(' / '),
+            it.map((i) => (i.quantidade != null ? numero(i.quantidade, 6) : '')).join(' / '), it.map((i) => (i.preco != null ? numero(i.preco, 2) : '')).join(' / ')]
+        }))
     } catch (e) { avisarErro(e) }
   }
 
@@ -161,7 +166,7 @@ export default function Gastos() {
                   onClick={() => sel && executar(() => api.put(`/gastos/${sel.id}/pago`, { pago: !sel.pago }), { recarregar })}>{sel?.pago ? 'Marcar não pago' : 'Marcar pago'}</Button>
                 <Button size="xs" variant="default" leftSection={<IconEdit size={14} />} disabled={!sel} onClick={() => sel && editar(sel)}>Editar</Button>
                 <Button size="xs" variant="default" color="red" leftSection={<IconTrash size={14} />} disabled={!sel} onClick={() => sel && remover(sel)}>Remover</Button>
-                <Button size="xs" variant="light" leftSection={<IconTrendingUp size={14} />} disabled={!sel?.investimento} onClick={() => setAporte(sel)}>Ativo do aporte</Button>
+                <Button size="xs" variant="light" leftSection={<IconTrendingUp size={14} />} disabled={!sel?.investimento} onClick={() => setAporte(sel)}>Ativo(s) do aporte</Button>
               </>}>
               <Tabela<Gasto & { cor?: string }> linhas={d.gastos.map((g) => ({ ...g, cor: SITUACAO[g.situacao].cor }))} maxLinhasAuto={14} selecao="uma" idDaLinha={(g) => String(g.id)}
                 aoSelecionar={(ls) => setSel(ls[0] ?? null)} aoDuploClique={editar} vazio="Nenhum gasto neste mês."
@@ -169,12 +174,13 @@ export default function Gastos() {
                   col.data('data_vencimento', 'Vencimento'),
                   col.texto('descricao', 'Descrição', { minWidth: 200 }),
                   col.centro('categoria', 'Categoria'),
-                  col.centro('ativo', 'Ativo', {
+                  col.centro('ativo', 'Ativo(s)', {
                     valueGetter: (p: any) => {
                       const g = p.data as Gasto
                       if (!g?.investimento) return ''
-                      if (!g.ativo_aporte) return '—'
-                      return g.ativo_aporte + (g.quantidade_aporte ? ` (${fmtQtd(Math.round(g.quantidade_aporte * 100) / 100)})${g.grupo_compra_aporte ? ' 🔗' : ''}` : '')
+                      if (!g.itens?.length) return '—'
+                      return g.itens.map((i) => i.ticker + (i.quantidade ? ` (${fmtQtd(Math.round(i.quantidade * 100) / 100)})` : '')).join(', ')
+                        + (g.itens.some((i) => i.grupo) ? ' 🔗' : '')
                     },
                   }),
                   col.moeda('valor', 'Valor'),
@@ -215,7 +221,14 @@ export default function Gastos() {
                   totais={inv.planos.length > 1 ? [{ plano: 'TOTAL', aportado: inv.total_aportado, valor_atual: inv.total_atual, variacao: inv.variacao, variacao_pct: inv.variacao_pct }] : undefined}
                   colunas={[
                     col.texto('plano', 'Plano', { cellStyle: { fontWeight: 600 } }),
-                    col.texto('ativos', 'Ativo', { valueGetter: (p: any) => (p.node?.rowPinned ? '' : (p.data.ativos as string[]).map((a) => (a in p.data.cotas ? `${a} (${fmtQtd(p.data.cotas[a])})` : a)).join(', ') || '—') }),
+                    col.centro('ativos', 'Ativos', {
+                      width: 150, sortable: false,
+                      cellRenderer: (p: any) => (p.node?.rowPinned ? null : !(p.data.ativos as string[]).length ? '—' : (
+                        <Button size="compact-xs" variant="subtle" leftSection={<IconPlus size={12} />} onClick={(e) => { e.stopPropagation(); setPlanoAtivos(p.data as Plano) }}>
+                          informações ({p.data.ativos.length})
+                        </Button>
+                      )),
+                    }),
                     col.centro('aportes', 'Aportes', { valueGetter: (p: any) => (p.node?.rowPinned ? '' : `${p.data.aportes_pagos}/${p.data.aportes_total}`) }),
                     col.moeda('aportado', 'Aportado'), col.moeda('valor_atual', 'Valor atual'),
                     col.moeda('variacao', 'Variação', { cellStyle: celula((p) => (p.value > 0 ? 'var(--cor-positivo)' : p.value < 0 ? 'var(--cor-negativo)' : null)) }),
@@ -224,26 +237,49 @@ export default function Gastos() {
                   ]} />
               )}
               <Stack gap={2} mt="xs">
-                {inv.planos.reduce((s, p) => s + p.sem_compra, 0) > 0 && <Text size="xs" c="dimmed">{inv.planos.reduce((s, p) => s + p.sem_compra, 0)} aporte(s) pago(s) sem compra registrada (contam pelo valor, sem variação) — use “Ativo do aporte”.</Text>}
+                {inv.planos.reduce((s, p) => s + p.sem_compra, 0) > 0 && <Text size="xs" c="dimmed">{inv.planos.reduce((s, p) => s + p.sem_compra, 0)} aporte(s) pago(s) sem compra registrada (contam pelo valor, sem variação) — use “Ativo(s) do aporte”.</Text>}
                 {inv.planos.length > 0 && !d.tem_cotacoes && <Text size="xs" c="var(--cor-alerta)">Cotações ainda não carregadas — usando o preço médio de Meus Ativos.</Text>}
                 {d.tem_cotacoes && d.sem_cotacao.length > 0 && <Text size="xs" c="var(--cor-alerta)">Sem cotação (usando preço médio): {d.sem_cotacao.join(', ')}.</Text>}
               </Stack>
             </Secao>
           )}
           {aporte && <JanelaAporte gastoId={aporte.id} aoFechar={() => setAporte(null)} />}
+          <Modal opened={!!planoAtivos} onClose={() => setPlanoAtivos(null)} centered title={<Text fw={700}>Ativos do plano: {planoAtivos?.plano}</Text>}>
+            {planoAtivos && (
+              <Stack gap="xs">
+                {planoAtivos.ativos.map((a) => (
+                  <Group key={a} justify="space-between">
+                    <Text fw={600}>{a}</Text>
+                    <Text size="sm" c={a in planoAtivos.cotas ? undefined : 'dimmed'}>{a in planoAtivos.cotas ? `${fmtQtd(Math.round(planoAtivos.cotas[a] * 1e4) / 1e4)} cotas` : 'sem compra registrada'}</Text>
+                  </Group>
+                ))}
+                <Text size="xs" c="dimmed">Cotas compradas com os aportes pagos deste plano. Aportado {moeda(planoAtivos.aportado)} · vale hoje {moeda(planoAtivos.valor_atual)}.</Text>
+              </Stack>
+            )}
+          </Modal>
         </>
       )}
     </Pagina>
   )
 }
 
-type DadosAporte = { gasto: Gasto; outros: Gasto[]; quantidade_compra: number | null; ativos: string[] }
+type Outro = Gasto & { na_mesma_compra: boolean }
+type DadosAporte = { gasto: Gasto; itens: ItemAporte[]; outros: Outro[]; ativos: string[] }
+type Linha = { ticker: string | null; qtd: string | number; preco: string | number }
+
+// Mesma regra do servidor: proporcional ao valor de cada aporte, o último leva o resto.
+function dividir(q: number, valores: number[]) {
+  const total = valores.reduce((s, v) => s + v, 0) || 1
+  const r6 = (x: number) => Math.round(x * 1e6) / 1e6
+  const partes = valores.slice(0, -1).map((v) => r6((q * v) / total))
+  return [...partes, r6(q - partes.reduce((s, x) => s + x, 0))]
+}
 
 function JanelaAporte({ gastoId, aoFechar }: { gastoId: number; aoFechar: () => void }) {
   const q = useQuery({ queryKey: ['gasto-aporte', gastoId], queryFn: () => api.get<DadosAporte>(`/gastos/${gastoId}/aporte`), gcTime: 0 })
   const d = q.data
   return (
-    <Modal opened onClose={aoFechar} centered size="lg" title={<Text fw={700}>Ativo do aporte{d ? `: ${d.gasto.descricao}` : ''}</Text>}>
+    <Modal opened onClose={aoFechar} centered size="xl" title={<Text fw={700}>Ativo(s) do aporte{d ? `: ${d.gasto.descricao}` : ''}</Text>}>
       {!d ? <Carregando /> : <FormAporte d={d} aoFechar={aoFechar} />}
     </Modal>
   )
@@ -251,57 +287,84 @@ function JanelaAporte({ gastoId, aoFechar }: { gastoId: number; aoFechar: () => 
 
 function FormAporte({ d, aoFechar }: { d: DadosAporte; aoFechar: () => void }) {
   const g = d.gasto
-  const grupo = g.grupo_compra_aporte
   const { executar, ocupado } = useAcao()
-  const [ticker, setTicker] = useState<string | null>(g.ativo_aporte)
-  const [qtd, setQtd] = useState<string | number>(d.quantidade_compra ? Math.round(d.quantidade_compra * 1e6) / 1e6 : '')
-  const [preco, setPreco] = useState<string | number>(g.preco_aporte && g.quantidade_aporte ? g.preco_aporte : '')
-  const [outros, setOutros] = useState<number[]>(d.outros.filter((o) => grupo && o.grupo_compra_aporte === grupo).map((o) => o.id))
+  const linhaVazia = (): Linha => ({ ticker: null, qtd: '', preco: '' })
+  const [linhas, setLinhas] = useState<Linha[]>(d.itens.length
+    ? d.itens.map((i) => ({ ticker: i.ticker, qtd: i.quantidade ? Math.round(i.quantidade * 1e6) / 1e6 : '', preco: i.quantidade && i.preco ? i.preco : '' }))
+    : [linhaVazia()])
+  const [outros, setOutros] = useState<number[]>(d.outros.filter((o) => o.na_mesma_compra).map((o) => o.id))
   const [proximas, setProximas] = useState(!!g.grupo_recorrencia)
-  const q = Number(qtd) || 0, p = Number(preco) || 0
+
+  const mudar = (i: number, campo: Partial<Linha>) => setLinhas(linhas.map((l, j) => (j === i ? { ...l, ...campo } : l)))
+  const preenchidas = linhas.filter((l) => l.ticker)
+  const usados = new Set(preenchidas.map((l) => l.ticker))
+  const compras = preenchidas.filter((l) => Number(l.qtd) > 0 && Number(l.preco) > 0)
   const aportes = [g, ...d.outros.filter((o) => outros.includes(o.id))]
   const previsto = aportes.reduce((s, a) => s + a.valor, 0)
-  const total = q * p
-  const divisao = useQuery({
-    queryKey: ['dividir', q, aportes.map((a) => a.valor)], enabled: q > 0 && aportes.length > 1,
-    queryFn: () => api.post<number[]>('/gastos/dividir', { quantidade: q, valores: aportes.map((a) => a.valor) }),
-  })
+  const total = compras.reduce((s, l) => s + Number(l.qtd) * Number(l.preco), 0)
+  const partes = compras.map((l) => dividir(Number(l.qtd), aportes.map((a) => a.valor)))
 
   async function salvar(desvincular = false) {
-    if (!desvincular && !ticker) return avisarErro('Selecione um ativo de Meus Ativos.')
-    const corpo = desvincular ? { ticker: null, aplicar_proximas: proximas }
-      : { ticker, quantidade: qtd === '' ? null : q, preco: preco === '' ? null : p, outros, aplicar_proximas: proximas }
+    if (!desvincular && !preenchidas.length) return avisarErro('Escolha pelo menos um ativo de Meus Ativos.')
+    for (const l of preenchidas) {
+      if ((l.qtd === '') !== (l.preco === '')) return avisarErro(`${l.ticker}: preencha a quantidade E o valor por cota (ou deixe os dois em branco).`)
+    }
+    if (aportes.length > 1 && !compras.length) return avisarErro('Para usar a compra em vários aportes, preencha a quantidade e o valor por cota.')
+    const corpo = desvincular ? { itens: [], outros: [], aplicar_proximas: proximas } : {
+      itens: preenchidas.map((l) => ({ ticker: l.ticker, quantidade: l.qtd === '' ? null : Number(l.qtd), preco: l.preco === '' ? null : Number(l.preco) })),
+      outros, aplicar_proximas: proximas,
+    }
     if (await executar(() => api.put(`/gastos/${g.id}/aporte`, corpo), { recarregar })) aoFechar()
   }
 
   return (
     <Stack>
       <Text size="sm" c="dimmed">Valor previsto {moeda(g.valor)} · vencimento {data(g.data_vencimento)}</Text>
-      <Select label="Ativo (Meus Ativos)" data={d.ativos} value={ticker} onChange={setTicker} searchable />
-      <Group grow>
-        <NumberInput label="Quantidade de cotas" value={qtd} onChange={setQtd} decimalSeparator="," decimalScale={6} min={0} hideControls />
-        <NumberInput label="Valor pago por cota" value={preco} onChange={setPreco} prefix="R$ " decimalSeparator="," thousandSeparator="." decimalScale={2} min={0} hideControls />
-      </Group>
-      {total > 0 && (
-        <Text size="sm" fw={600}>Total da compra: {moeda(total)}{Math.abs(total - previsto) >= 0.005 && <Text span c="dimmed" fw={400}> ({total > previsto ? '+' : '−'} {moeda(Math.abs(total - previsto))} vs. previsto)</Text>}</Text>
-      )}
-      <Text size="xs" c="dimmed">Ao salvar com quantidade e valor por cota, o aporte é marcado como pago (Investimento não mexe no Saldo Corretora). Para só escolher o ativo de uma parcela futura, deixe quantidade e valor em branco.</Text>
+      <Secao titulo="Ativos comprados" descricao="Uma linha por ativo. Deixe quantidade e valor em branco para só escolher o ativo (ex.: parcela futura).">
+        <Stack gap="xs">
+          {linhas.map((l, i) => (
+            <Group key={i} gap="xs" align="flex-end" wrap="nowrap">
+              <Select label={i === 0 ? 'Ativo (Meus Ativos)' : undefined} placeholder="Ativo" searchable style={{ flex: 1 }} value={l.ticker}
+                data={d.ativos.map((t) => ({ value: t, label: t, disabled: usados.has(t) && t !== l.ticker }))} onChange={(v) => mudar(i, { ticker: v })} />
+              <NumberInput label={i === 0 ? 'Quantidade de cotas' : undefined} placeholder="Qtd." w={150} value={l.qtd} onChange={(v) => mudar(i, { qtd: v })}
+                decimalSeparator="," decimalScale={6} min={0} hideControls />
+              <NumberInput label={i === 0 ? 'Valor pago por cota' : undefined} placeholder="R$" w={150} value={l.preco} onChange={(v) => mudar(i, { preco: v })}
+                prefix="R$ " decimalSeparator="," thousandSeparator="." decimalScale={2} min={0} hideControls />
+              <Text size="sm" w={110} ta="right" mb={8}>{Number(l.qtd) > 0 && Number(l.preco) > 0 ? moeda(Number(l.qtd) * Number(l.preco)) : ''}</Text>
+              <ActionIcon variant="subtle" color="red" mb={4} disabled={linhas.length === 1 && !l.ticker}
+                onClick={() => setLinhas(linhas.length === 1 ? [linhaVazia()] : linhas.filter((_, j) => j !== i))}><IconTrash size={16} /></ActionIcon>
+            </Group>
+          ))}
+          <Group justify="space-between">
+            <Button size="xs" variant="light" leftSection={<IconPlus size={14} />} onClick={() => setLinhas([...linhas, linhaVazia()])}>Adicionar ativo</Button>
+            {total > 0 && (
+              <Text size="sm" fw={600}>Total da compra: {moeda(total)}{Math.abs(total - previsto) >= 0.005 && <Text span c="dimmed" fw={400}> ({total > previsto ? '+' : '−'} {moeda(Math.abs(total - previsto))} vs. previsto{aportes.length > 1 ? ' dos aportes marcados' : ''})</Text>}</Text>
+            )}
+          </Group>
+        </Stack>
+      </Secao>
       {d.outros.length > 0 && (
-        <Secao titulo="Usar a mesma compra para outros aportes" descricao="Ex.: 100 ações de um exercício para um aporte de R$ 1.000 e outro de R$ 500. A quantidade é dividida pelo valor de cada aporte.">
+        <Secao titulo="Usar a mesma compra para outros aportes" descricao="Marque os investimentos pagos com esta compra. Cada ativo é dividido pelo valor de cada aporte (ex.: aportes de R$ 1.000 e R$ 500 ficam com 2/3 e 1/3 das cotas).">
           <Stack gap={4}>
             {d.outros.map((o) => (
               <Checkbox key={o.id} checked={outros.includes(o.id)} onChange={(e) => setOutros(e.currentTarget.checked ? [...outros, o.id] : outros.filter((x) => x !== o.id))}
-                label={`${data(o.data_vencimento)} · ${o.descricao} · ${moeda(o.valor)}${o.ativo_aporte && o.grupo_compra_aporte !== grupo ? ` (ativo ${o.ativo_aporte})` : ''}`} />
+                label={`${data(o.data_vencimento)} · ${o.descricao} · ${moeda(o.valor)}${o.itens.length && !o.na_mesma_compra ? ` (ativo ${o.itens.map((x) => x.ticker).join(', ')})` : ''}`} />
             ))}
-            {divisao.data && aportes.length > 1 && p > 0 && aportes.map((a, i) => (
-              <Text key={a.id} size="xs">→ {a.descricao}: {fmtQtd(Math.round(divisao.data[i] * 1e4) / 1e4)} cotas ({moeda(divisao.data[i] * p)})</Text>
-            ))}
+            {aportes.length > 1 && compras.length > 0 && (
+              <Stack gap={0} mt={4}>
+                {aportes.map((a, k) => (
+                  <Text key={a.id} size="xs">→ {a.descricao}: {compras.map((l, j) => `${l.ticker} ${fmtQtd(Math.round(partes[j][k] * 1e4) / 1e4)}`).join(' · ')}
+                    {' '}({moeda(compras.reduce((s, l, j) => s + partes[j][k] * Number(l.preco), 0))})</Text>
+                ))}
+              </Stack>
+            )}
           </Stack>
         </Secao>
       )}
-      {g.grupo_recorrencia && <Switch label="Usar este ativo também nas próximas parcelas não pagas do plano" checked={proximas} onChange={(e) => setProximas(e.currentTarget.checked)} />}
+      <Text size="xs" c="dimmed">Ao salvar com quantidade e valor por cota, os aportes marcados ficam pagos (Investimento não mexe no Saldo Corretora).</Text>
+      {aportes.some((a) => a.grupo_recorrencia) && <Switch label="Usar estes ativos também nas próximas parcelas não pagas dos planos" checked={proximas} onChange={(e) => setProximas(e.currentTarget.checked)} />}
       <Group justify="flex-end">
-        {g.ativo_aporte && <Button variant="light" color="red" onClick={() => salvar(true)}>Desvincular</Button>}
+        {g.itens.length > 0 && <Button variant="light" color="red" onClick={() => salvar(true)}>Desvincular</Button>}
         <Button variant="default" onClick={aoFechar}>Cancelar</Button>
         <Button loading={ocupado} onClick={() => salvar()}>Salvar</Button>
       </Group>
