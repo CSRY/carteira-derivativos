@@ -225,20 +225,49 @@ class _Sessao:
         return _extrair_resultado(self.page)
 
 
+def _base(o: dict) -> str:
+    return o.get("ativo_base") or o["ticker"][:4]
+
+
+def _em_pedacos(lista: list[dict], limite: int) -> list[list[dict]]:
+    return [lista[i:i + limite] for i in range(0, len(lista), limite)]
+
+
 def _blocos_por_ativo(opcoes: list[dict], limite: int = MAX_POR_BLOCO) -> list[list[dict]]:
     """
-    Um bloco para cada ativo-objeto E tipo: opções BOVA só com opções BOVA, e calls nunca junto
-    com puts. Grupo com mais opções que o limite do simulador é dividido em pedaços de `limite`.
+    Calls nunca junto com puts. Dentro de cada tipo:
+      1. cabe no limite do simulador (20)  -> todas juntas num bloco só;
+      2. não cabe -> opções BOVA num bloco e as demais juntas em outro (se couberem);
+      3. as demais ainda não cabem -> um bloco por ativo-objeto.
+    Qualquer grupo maior que o limite é dividido em pedaços de `limite`.
     """
-    grupos = {}
+    por_tipo = {}
     for o in opcoes:
-        chave = (o.get("ativo_base") or o["ticker"][:4], o.get("tipo_opcao") or "?")
-        grupos.setdefault(chave, []).append(o)
+        por_tipo.setdefault(o.get("tipo_opcao") or "?", []).append(o)
     blocos = []
-    for chave in sorted(grupos):
-        lista = grupos[chave]
-        blocos += [lista[i:i + limite] for i in range(0, len(lista), limite)]
+    for tipo in sorted(por_tipo):
+        lista = sorted(por_tipo[tipo], key=lambda o: (_base(o), o["ticker"]))
+        if len(lista) <= limite:
+            blocos.append(lista)
+            continue
+        bova = [o for o in lista if _base(o).upper().startswith("BOVA")]
+        demais = [o for o in lista if not _base(o).upper().startswith("BOVA")]
+        blocos += _em_pedacos(bova, limite)
+        if len(demais) <= limite:
+            if demais:
+                blocos.append(demais)
+            continue
+        por_ativo = {}
+        for o in demais:
+            por_ativo.setdefault(_base(o), []).append(o)
+        for ativo in sorted(por_ativo):
+            blocos += _em_pedacos(por_ativo[ativo], limite)
     return blocos
+
+
+def _nome_bloco(bloco: list[dict]) -> str:
+    ativos = sorted({_base(o) for o in bloco})
+    return ativos[0] if len(ativos) == 1 else ", ".join(ativos)
 
 
 def consultar_margem_b3(opcoes: list[dict], headless: bool = True, informar=None) -> dict:
@@ -246,7 +275,7 @@ def consultar_margem_b3(opcoes: list[dict], headless: bool = True, informar=None
     opcoes: [{"ticker", "quantidade_compra", "quantidade_venda", "ativo_base"?, "tipo_opcao"?}]
         (use montar_opcoes_para_b3() para converter a partir de listar_opcoes(origem='simulada'))
 
-    Calcula cada bloco (ativo-objeto + tipo, ver _blocos_por_ativo) separado, na mesma janela.
+    Calcula cada bloco (calls e puts sempre separados, ver _blocos_por_ativo) na mesma janela.
     As margens de calls e de puts são contabilizadas de forma diferente, então NÃO são somadas:
     Retorna {"por_tipo": {"CALL": {"saldo", "detalhes"}, "PUT": {...}},
              "blocos": [{"ativo", "tipo", "opcoes", "saldo", "detalhes"}]}.
@@ -258,7 +287,7 @@ def consultar_margem_b3(opcoes: list[dict], headless: bool = True, informar=None
     with _Sessao(headless) as s:
         _selecionar_opcao_sobre_acao(s.page)
         for n, bloco in enumerate(blocos, 1):
-            ativo = bloco[0].get("ativo_base") or bloco[0]["ticker"][:4]
+            ativo = _nome_bloco(bloco)
             tipo = bloco[0].get("tipo_opcao") or "?"
             if informar:
                 informar(f"Simulador B3: {ativo} {'compra' if tipo == 'CALL' else 'venda'} "

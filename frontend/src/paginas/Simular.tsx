@@ -170,7 +170,7 @@ export default function Simular() {
               )
             })}
           </SimpleGrid>
-          <Text size="xs" c="dimmed" mt="sm">Cada ativo-objeto é calculado separado, e opções de compra nunca junto com opções de venda (até 20 por cálculo, limite do simulador). Os totais de compra e de venda não são somados, porque as margens são contabilizadas de forma diferente.</Text>
+          <Text size="xs" c="dimmed" mt="sm">Opções de compra nunca são calculadas junto com opções de venda. Em cada tipo, até 20 opções vão num cálculo só (limite do simulador); passando disso, as da BOVA são calculadas à parte e as demais juntas, ou cada ativo-objeto separado se ainda passarem de 20. Os totais de compra e de venda não são somados, porque as margens são contabilizadas de forma diferente.</Text>
         </Secao>
       )}
       {tarefaMargem.rodando && <Nota titulo="Consultando o simulador da B3">{tarefaMargem.tarefa?.progresso || 'Aguarde...'}</Nota>}
